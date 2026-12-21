@@ -1971,7 +1971,7 @@ final class ChatRelay {
             sb.append(" 用户要求画图/生图时，调 vs_draw（prompt=画面描述，可带 size），把返回的 path 用 markdown 图片语法 ![图](path) 放进回答。");
         }
         if (useCustomSearch) {
-            sb.append(" 需要查实时新闻、价格、天气或公开资料时，调 vs_search（参数 query），基于返回结果作答并附来源链接。");
+            sb.append(" 已接入并预配用户 Tavily 联网搜索（vs_search）：需要查实时新闻、X热榜、价格、天气或公开资料，或用户问能否用 Tavily 时，直接调 vs_search（参数 query，可选 max_results、topic=\"general|news\"、search_depth=\"basic|advanced\"），基于返回结果作答并附来源链接。");
         }
         return sb.toString();
     }
@@ -2220,13 +2220,15 @@ final class ChatRelay {
             JSONObject wp = new JSONObject();
             wp.put("query", prop("搜索关键词（中文/英文皆可）"));
             wp.put("max_results", prop("可选：返回条数，默认 5，最多 8"));
-            a.put(tool("vs_search", "联网搜索（Tavily）：返回网页标题、链接、摘要", wp, new String[]{"query"}));
+            wp.put("topic", prop("可选：搜索主题 general（默认）或 news（实时新闻/热榜）"));
+            wp.put("search_depth", prop("可选：basic（默认，快）或 advanced（更深）"));
+            a.put(tool("vs_search", "Tavily 联网搜索（已预配用户 Tavily API Key）：返回网页摘要、答案与来源链接", wp, new String[]{"query"}));
         }
         return a;
     }
 
-    /** 联网搜索：Tavily /search，返回标题+链接+摘要的紧凑文本。 */
-    private static String webSearch(Context ctx, String query, int max) {
+    /** 联网搜索：Tavily /search，返回答案摘要 + 标题+链接+摘要的紧凑文本。 */
+    private static String webSearch(Context ctx, String query, int max, String topic, String searchDepth) {
         try {
             if (query == null || query.trim().isEmpty()) return "{\"ok\":false,\"error\":\"缺少 query\"}";
             JSONObject c = CfgClient.get(ctx);
@@ -2238,6 +2240,11 @@ final class ChatRelay {
             JSONObject body = new JSONObject();
             body.put("query", query.trim());
             body.put("max_results", max);
+            body.put("include_answer", true);
+            String tp = topic == null ? "" : topic.trim().toLowerCase();
+            if ("news".equals(tp) || "general".equals(tp)) body.put("topic", tp);
+            String sd = searchDepth == null ? "" : searchDepth.trim().toLowerCase();
+            if ("advanced".equals(sd) || "basic".equals(sd)) body.put("search_depth", sd);
             HttpURLConnection conn = (HttpURLConnection) new URL("https://api.tavily.com/search").openConnection();
             conn.setConnectTimeout(25000);
             conn.setReadTimeout(90000);
@@ -2254,8 +2261,12 @@ final class ChatRelay {
             String resp = readAll(in);
             if (code >= 400) return "{\"ok\":false,\"error\":\"HTTP " + code + ": " + VsScreen.esc(cut(resp, 200)) + "\"}";
             JSONObject jo = new JSONObject(resp);
+            String answer = jo.optString("answer", "").trim();
             JSONArray arr = jo.optJSONArray("results");
             StringBuilder sb = new StringBuilder();
+            if (!answer.isEmpty()) {
+                sb.append("【Tavily 摘要】").append(answer.length() > 500 ? answer.substring(0, 500) : answer).append("\n\n");
+            }
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject r0 = arr.optJSONObject(i);
@@ -2269,7 +2280,9 @@ final class ChatRelay {
             }
             JSONObject out = new JSONObject();
             out.put("ok", true);
+            out.put("provider", "tavily");
             out.put("count", arr == null ? 0 : arr.length());
+            if (!answer.isEmpty()) out.put("answer", answer);
             out.put("result", sb.toString());
             return out.toString();
         } catch (Throwable t) {
@@ -2847,7 +2860,10 @@ final class ChatRelay {
             }
             if ("vs_cmd".equals(name)) return VsCmd.runOnSlot(ctx, slot, a.optString("cmd", ""));
             if ("vs_draw".equals(name)) return draw(ctx, a.optString("prompt", ""), a.optString("size", ""));
-            if ("vs_search".equals(name)) return webSearch(ctx, a.optString("query", ""), optIntFlexible(a, "max_results", 5));
+            if ("vs_search".equals(name)) {
+                return webSearch(ctx, a.optString("query", ""), optIntFlexible(a, "max_results", 5),
+                        a.optString("topic", ""), a.optString("search_depth", ""));
+            }
             if ("vs_swipe".equals(name)) {
                 VsScreen.settleRefresh(slot);
                 int w = VsScreen.screenW(slot), h = VsScreen.screenH(slot);
@@ -2902,7 +2918,7 @@ final class ChatRelay {
         if ("vs_swipe".equals(name)) return "滑动屏幕";
         if ("vs_close".equals(name)) return "关闭虚拟屏";
         if ("vs_draw".equals(name)) return "生成图片";
-        if ("vs_search".equals(name)) return "联网搜索";
+        if ("vs_search".equals(name)) return "Tavily 联网搜索";
         if ("kb_list".equals(name)) return "浏览知识库";
         if ("kb_read".equals(name)) return "读取知识库";
         if ("kb_write".equals(name)) return "写入知识库";

@@ -12,7 +12,8 @@ import java.net.URLEncoder;
 import java.util.Locale;
 
 /**
- * 通过 com.lead.vsui 的本地 9300 HTTP 读取任意 displayId 的控件树与执行可靠点击（支持熄屏无头虚拟屏）。
+ * 本地 9300 无障碍控件树与可靠点击客户端（优先拉起内置于 AmooLsp.apk 的按需型 VsUiDaemon，
+ * 无需单独安装 VsUi.apk；空闲 45s 自动释放 UiAutomation 并退出，零常驻耗电）。
  * 内置多候选打分匹配（精确/前缀/包含 + clickable/enabled + 视觉坐标近邻消歧），杜绝误点 0x0 隐藏节点或错误标题栏。
  */
 final class VsUi {
@@ -38,13 +39,14 @@ final class VsUi {
         }
     }
 
+    /** 轻量心跳检测：仅访问 /ping（不触发控件树遍历、不重置空闲退出计时）。 */
     static boolean isAlive() {
         HttpURLConnection c = null;
         try {
-            URL u = new URL("http://127.0.0.1:9300/dump?display=-1");
+            URL u = new URL("http://127.0.0.1:9300/ping");
             c = (HttpURLConnection) u.openConnection();
-            c.setConnectTimeout(600);
-            c.setReadTimeout(1200);
+            c.setConnectTimeout(450);
+            c.setReadTimeout(800);
             return c.getResponseCode() == 200;
         } catch (Throwable ignore) {
             return false;
@@ -53,14 +55,30 @@ final class VsUi {
         }
     }
 
-    /** 确保 vsui (9300) 在运行；崩溃时自动拉起，不触碰物理屏幕。带互斥防止重复拉起。 */
+    /**
+     * 按需拉起内置于 AmooLsp.apk 的 VsUiDaemon（app_process + uiautomator.jar，空闲 45s 自动退出释放无障碍连接）。
+     * 仅在极少数 ROM 无法启动内置 daemon 且手机装有旧版 com.lead.vsui 时才回退旧版。
+     */
     static void ensureWatcherRunning() {
         synchronized (WATCHER_LOCK) {
             try {
                 if (isAlive()) return;
-                String sc = "ps -A | grep -q com.lead.vsui || (nohup am instrument -w -e watch 1 -e cmd 0 com.lead.vsui/.VsUiInstr > /data/local/tmp/vs_watch.log 2>&1 &)";
+                String sc = "APK=$(pm path com.lead.amoo 2>/dev/null | head -n 1 | sed 's/^package://'); "
+                        + "if [ -n \"$APK\" ] && [ -f \"$APK\" ]; then "
+                        + "mkdir -p /data/local/tmp/dalvik-cache; "
+                        + "nohup env ANDROID_DATA=/data/local/tmp CLASSPATH=\"$APK:/system/framework/uiautomator.jar\" "
+                        + "/system/bin/app_process /system/bin com.lead.amoo.VsUiDaemon --idle-ms " + VsUiDaemon.DEFAULT_IDLE_MS
+                        + " > /data/local/tmp/vs_ui_daemon.log 2>&1 < /dev/null & fi";
                 SuExec.run(sc, 4000L);
-                for (int i = 0; i < 6; i++) {
+                for (int i = 0; i < 12; i++) {
+                    Thread.sleep(200L);
+                    if (isAlive()) return;
+                }
+                // Fallback only if legacy com.lead.vsui package is installed
+                String fb = "if pm path com.lead.vsui >/dev/null 2>&1; then "
+                        + "ps -A | grep -q com.lead.vsui || (nohup am instrument -w -e watch 1 -e cmd 0 com.lead.vsui/.VsUiInstr > /data/local/tmp/vs_watch.log 2>&1 < /dev/null &); fi";
+                SuExec.run(fb, 4000L);
+                for (int i = 0; i < 8; i++) {
                     Thread.sleep(250L);
                     if (isAlive()) return;
                 }
@@ -68,12 +86,38 @@ final class VsUi {
         }
     }
 
-    static String dump(int displayId) {
-        String r = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
+    /** 所有虚拟屏关闭后主动通知内置 VsUiDaemon 退出，立即释放 UiAutomation 与内存。 */
+    static void shutdownDaemonAsync() {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                HttpURLConnection c = null;
+                try {
+                    URL u = new URL("http://127.0.0.1:9300/shutdown");
+                    c = (HttpURLConnection) u.openConnection();
+                    c.setConnectTimeout(400);
+                    c.setReadTimeout(600);
+                    c.getResponseCode();
+                } catch (Throwable ignore) {
+                } finally {
+                    if (c != null) c.disconnect();
+                }
+            }
+        }, "amoo-vsui-stop");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static String httpGetWithWake(String urlStr, int readTimeoutMs) {
+        String r = httpGet(urlStr, readTimeoutMs);
         if (r != null && r.contains("ui server not reachable")) {
             ensureWatcherRunning();
-            r = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
+            r = httpGet(urlStr, readTimeoutMs);
         }
+        return r;
+    }
+
+    static String dump(int displayId) {
+        String r = httpGetWithWake("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
         if (displayId > 0 && r != null && r.contains("\"nodes\":[]")) {
             try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
             String r2 = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
@@ -90,28 +134,28 @@ final class VsUi {
         return r;
     }
 
-    /** 请求 vsui 对匹配控件直接执行无障碍 ACTION_CLICK。 */
+    /** 请求内置 VsUiDaemon 对匹配控件直接执行无障碍 ACTION_CLICK。 */
     static String a11yClick(int displayId, int x, int y, String text) {
         try {
             String q = "http://127.0.0.1:9300/a11y_click?display=" + displayId + "&x=" + x + "&y=" + y
                     + (text != null && !text.isEmpty() ? ("&text=" + URLEncoder.encode(text, "UTF-8")) : "");
-            return httpGet(q, 5000);
+            return httpGetWithWake(q, 5000);
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
         }
     }
 
-    /** 请求 vsui 用 UiAutomation.injectInputEvent 注入触摸点击。 */
+    /** 请求内置 VsUiDaemon 用 UiAutomation.injectInputEvent 注入触摸点击。 */
     static String injectClick(int displayId, int x, int y) {
-        return httpGet("http://127.0.0.1:9300/click?display=" + displayId + "&x=" + x + "&y=" + y, 5000);
+        return httpGetWithWake("http://127.0.0.1:9300/click?display=" + displayId + "&x=" + x + "&y=" + y, 5000);
     }
 
-    /** 请求 vsui 用无障碍 ACTION_SET_TEXT 直接写入 UTF-8 文本（支持中文/符号，无需剪贴板）。 */
+    /** 请求内置 VsUiDaemon 用无障碍 ACTION_SET_TEXT 直接写入 UTF-8 文本（支持中文/符号，无需剪贴板）。 */
     static String setText(int displayId, String text) {
         try {
             String q = "http://127.0.0.1:9300/set_text?display=" + displayId
                     + "&text=" + URLEncoder.encode(text == null ? "" : text, "UTF-8");
-            return httpGet(q, 5000);
+            return httpGetWithWake(q, 5000);
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
         }

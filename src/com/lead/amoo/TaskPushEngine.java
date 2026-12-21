@@ -185,6 +185,7 @@ final class TaskPushEngine {
 
     private static void execute(Context ctx, TaskRecord rec) {
         PowerManager.WakeLock wl = null;
+        VsService.beginTask(ctx);
         rec.startedAt = System.currentTimeMillis();
         rec.status = "running";
         rec.screenWasOff = !VsUi.screenAwake();
@@ -294,6 +295,7 @@ final class TaskPushEngine {
             if (wl != null && wl.isHeld()) {
                 try { wl.release(); } catch (Throwable ignore) { }
             }
+            VsService.endTask();
         }
     }
 

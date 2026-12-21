@@ -79,7 +79,11 @@ final class FloatWin {
     static boolean hasAttention() { return attentionActive; }
     private static volatile boolean forced = false;
     static boolean isForced() { return forced; }
-    static void force(boolean f) { forced = f; if (!f && !attentionActive) hide(); }
+    static void force(boolean f) {
+        forced = f;
+        if (!f && !attentionActive) hide();
+        VsService.notifyActivity();
+    }
 
     /**
      * 在悬浮图标上展示高辨识度提醒标志（脉冲 ! 徽章 + 侧边提示胶囊；展开时置顶显示人工操作横幅）。
@@ -94,6 +98,7 @@ final class FloatWin {
         attentionOnDone = onDone;
         attentionOnCancel = onCancel;
         attentionActive = true;
+        VsService.ensureActiveForeground(c);
 
         Runnable r = new Runnable() {
             @Override public void run() {
@@ -118,6 +123,7 @@ final class FloatWin {
         attentionCanPullReal = false;
         attentionOnDone = null;
         attentionOnCancel = null;
+        VsService.notifyActivity();
         Runnable r = new Runnable() {
             @Override public void run() {
                 stopPulse();

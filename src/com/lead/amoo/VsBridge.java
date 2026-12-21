@@ -103,6 +103,13 @@ final class VsBridge {
         t.start();
     }
 
+    /** 确保存活：通过 ConfigProvider 触发本机控制面静默自启（已在线时 <3ms 返回）。 */
+    static boolean ensureReady(Context ctx) {
+        if (ctx == null) return false;
+        Endpoint e = endpoint(ctx);
+        return e.running && e.port > 0;
+    }
+
     /** One-shot probe at Amoo start: proves Amoo -> provider -> root helper. */
     static void probe(Context ctx) {
         Endpoint e = endpoint(ctx);

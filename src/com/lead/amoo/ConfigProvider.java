@@ -44,10 +44,25 @@ public class ConfigProvider extends ContentProvider {
                 return out;
             }
             if ("vs".equals(method)) {
-                String tok = getContext().getSharedPreferences("amoo_vs", android.content.Context.MODE_PRIVATE).getString("token", "");
-                boolean up = false;
-                try { java.net.Socket so = new java.net.Socket(); so.connect(new java.net.InetSocketAddress("127.0.0.1", 9100), 200); so.close(); up = true; } catch (Throwable ignore) { }
-                out.putInt("port", 9100);
+                boolean up = VsServer.isListening();
+                if (!up && getContext() != null) {
+                    // 打开 Amoo 或重启手机后首次请求时，本机自动静默拉起 127.0.0.1:9100（无需电脑、不挂常驻通知）
+                    up = VsServer.ensureRunning(getContext().getApplicationContext(), 1200L);
+                }
+                int port = VsServer.isListening() ? VsServer.portNo() : 9100;
+                if (!up) {
+                    try {
+                        java.net.Socket so = new java.net.Socket();
+                        so.connect(new java.net.InetSocketAddress("127.0.0.1", port), 200);
+                        so.close();
+                        up = true;
+                    } catch (Throwable ignore) { }
+                }
+                String tok = VsServer.tokenValue();
+                if (tok == null || tok.isEmpty()) {
+                    tok = getContext().getSharedPreferences("amoo_vs", android.content.Context.MODE_PRIVATE).getString("token", "");
+                }
+                out.putInt("port", port);
                 out.putString("token", tok);
                 out.putBoolean("running", up);
                 return out;

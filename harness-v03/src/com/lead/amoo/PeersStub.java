@@ -16,6 +16,7 @@ final class Hook {
 }
 
 final class VsBridge {
+    static boolean ensureReady(Context ctx) { return true; }
     static void postAsync(Context ctx, String path, String jsonBody) { }
 }
 
@@ -35,6 +36,10 @@ final class FloatWin {
 final class AskUserOverlay {
     static final class Handle { void dismiss() { } }
     static Handle show(Context c, AskUserGate.PendingAsk pa) { return new Handle(); }
+}
+
+final class VsUiDaemon {
+    static final long DEFAULT_IDLE_MS = 45000L;
 }
 
 final class VsServer {

@@ -506,6 +506,7 @@ final class VsScreen {
                     syncLegacyPulled(s);
                 }
                 try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
+                try { VsService.ensureActiveForeground(ctx); } catch (Throwable ignore) { }
                 Log.i(TAG, "created " + s.name + " displayId=" + s.displayId + " flags=0x" + Integer.toHexString(usedFlags));
                 return "{\"ok\":true,\"slot\":" + slot + ",\"name\":\"" + esc(s.name)
                         + "\",\"displayId\":" + s.displayId + ",\"width\":" + nw
@@ -1452,6 +1453,7 @@ final class VsScreen {
                         FloatWin.hide();
                     }
                 } catch (Throwable ignore) { }
+                try { VsService.notifyActivity(); } catch (Throwable ignore) { }
                 return buildCloseJson(-1, true, killApp, killedPkgs, keptPkgs, 0, activeSlotId());
             }
             Slot target = getSlot(reqSlot);
@@ -1478,6 +1480,7 @@ final class VsScreen {
             } else {
                 try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
             }
+            try { VsService.notifyActivity(); } catch (Throwable ignore) { }
             return buildCloseJson(closedId, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
         }
     }

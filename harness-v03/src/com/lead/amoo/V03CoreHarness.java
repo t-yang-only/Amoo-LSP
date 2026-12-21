@@ -417,6 +417,18 @@ public final class V03CoreHarness {
         String lblScLs = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
                 "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"tool\\\":\\\"ls\\\",\\\"paths\\\":[\\\"/sdcard/Download\\\"]}\"}");
         check("official_lbl_stepclaw_ls", "列出文件 · Download".equals(lblScLs), String.valueOf(lblScLs));
+        String lblSearch = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
+                "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"command\\\":[\\\"python3\\\",\\\"/root/.openclaw/workspace/.amoo_tool.py\\\",\\\"vs_search\\\",\\\"{\\\\\\\"query\\\\\\\":\\\\\\\"X热榜\\\\\\\"}\\\"]}\"}");
+        check("official_lbl_bridge_tavily", "Tavily 联网搜索 · X热榜".equals(lblSearch), String.valueOf(lblSearch));
+        String augTavOn = OfficialAutoBridge.augmentOfficialMessageContent("可以用这个Tavily吗", true, false, true, true);
+        check("official_tavily_ready_guide", augTavOn != null && augTavOn.contains("Tavily") && augTavOn.contains("vs_search"), "");
+        String augTavOff = OfficialAutoBridge.augmentOfficialMessageContent("可以用这个Tavily吗", true, false, false, false);
+        check("official_tavily_off_guide", augTavOff != null && augTavOff.contains("未启用自定义 Tavily") && !augTavOff.contains("预配用户 Tavily API Key"), "");
+        String augTavTurn2 = OfficialAutoBridge.augmentOfficialMessageContent("可以用这个Tavily吗", true, true, true, true);
+        check("official_tavily_turn2_hint", augTavTurn2 != null && augTavTurn2.contains(OfficialAutoBridge.TAVILY_HINT_MARKER)
+                && augTavTurn2.contains("vs_search"), "");
+        String augTavTurn2Off = OfficialAutoBridge.augmentOfficialMessageContent("可以用这个Tavily吗", true, true, false, true);
+        check("official_tavily_turn2_off_noop", "可以用这个Tavily吗".equals(augTavTurn2Off), "");
         String pyBridge = OfficialAutoBridge.buildToolBridgePythonScript();
         check("official_bridge_py_clean", pyBridge.contains("/vs/tool") && pyBridge.contains("X-Amoo-Vs")
                 && pyBridge.contains("'compact': True") && !pyBridge.contains("sk-"), "");

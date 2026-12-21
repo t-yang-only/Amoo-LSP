@@ -30,33 +30,62 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class VsServer {
     private static final String TAG = "AmooLsp:VSS";
     private static final AtomicBoolean STARTED = new AtomicBoolean(false);
+    private static final Object READY_LOCK = new Object();
     private static volatile String token = "";
-    private static int port = 0;
+    private static volatile int port = 0;
 
     static int portNo() { return port; }
     static String tokenValue() { return token; }
     static boolean isListening() { return port > 0; }
 
     static void install(final Context appCtx) {
-        if (!STARTED.compareAndSet(false, true)) return;
-        Thread t = new Thread(new Runnable() {
-            @Override public void run() {
-                final Context ctx = appCtx;
-                JSONObject cfg = CfgClient.get(ctx);
-                if (!"true".equals(cfg.optString(Store.K_VS_SERVER, "false"))) {
-                    Log.i(TAG, "disabled (设置 → 虚拟屏 → 启用本机控制面)");
-                    return;
-                }
-                token = ensureToken(ctx);
-                try {
-                    SuExec.run("echo '" + token + "' > /data/local/tmp/amoo_vs_token && chmod 644 /data/local/tmp/amoo_vs_token", 4000L);
-                } catch (Throwable ignore) { }
-                Log.i(TAG, "token=" + token);
-                serve(ctx);
+        ensureRunning(appCtx, 0L);
+    }
+
+    /**
+     * 静默拉起本地 127.0.0.1:9100 控制面（可等待至端口绑定就绪，典型耗时 <30ms）。
+     * 直接读取本进程 SharedPreferences，避免在 ConfigProvider 中触发递归 Binder 调用。
+     */
+    static boolean ensureRunning(final Context appCtx, long waitMs) {
+        if (port > 0) return true;
+        if (appCtx == null) return false;
+        final Context ctx = appCtx.getApplicationContext() != null ? appCtx.getApplicationContext() : appCtx;
+        try {
+            JSONObject cfg = Store.toJson(Store.prefs(ctx));
+            if (!"true".equals(cfg.optString(Store.K_VS_SERVER, "false"))) {
+                Log.i(TAG, "disabled (设置 → 虚拟屏 → 启用本机控制面)");
+                return false;
             }
-        }, "amoo-vs-server");
-        t.setDaemon(true);
-        t.start();
+        } catch (Throwable ignore) { }
+
+        if (STARTED.compareAndSet(false, true)) {
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        token = ensureToken(ctx);
+                        Log.i(TAG, "starting local control plane (zero-poll standby)");
+                        serve(ctx);
+                    } finally {
+                        port = 0;
+                        STARTED.set(false);
+                        synchronized (READY_LOCK) { READY_LOCK.notifyAll(); }
+                    }
+                }
+            }, "amoo-vs-server");
+            t.setDaemon(true);
+            t.start();
+        }
+        if (waitMs > 0L) {
+            long deadline = android.os.SystemClock.uptimeMillis() + waitMs;
+            synchronized (READY_LOCK) {
+                while (port <= 0 && STARTED.get()) {
+                    long rem = deadline - android.os.SystemClock.uptimeMillis();
+                    if (rem <= 0L) break;
+                    try { READY_LOCK.wait(Math.min(rem, 150L)); } catch (InterruptedException ie) { break; }
+                }
+            }
+        }
+        return port > 0;
     }
 
     private static String ensureToken(Context ctx) {
@@ -73,13 +102,38 @@ final class VsServer {
         ServerSocket ss = null;
         for (int p = 9100; p <= 9109 && ss == null; p++) {
             try {
-                ss = new ServerSocket(p, 32, InetAddress.getByName("127.0.0.1"));
+                ServerSocket cand = new ServerSocket();
+                cand.setReuseAddress(true);
+                cand.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), p), 32);
+                ss = cand;
                 port = p;
             } catch (Throwable ignore) { ss = null; }
         }
-        if (ss == null) { Log.i(TAG, "no free port 9100-9109"); return; }
+        if (ss == null) {
+            Log.i(TAG, "no free port 9100-9109");
+            return;
+        }
+        synchronized (READY_LOCK) { READY_LOCK.notifyAll(); }
         Log.i(TAG, "listening 127.0.0.1:" + port);
-        OfficialAutoBridge.provisionOpenClawBridge(port, token);
+        final int boundPort = port;
+        final String boundToken = token;
+        Thread prov = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    // Android 15/16 blocks outbound HTTPS for cached UIDs (netpolicy APP_BACKGROUND) when
+                    // VsService demotes to zero-poll standby; whitelisting lifts the socket firewall without
+                    // keeping any foreground notification or polling loop alive.
+                    SuExec.run("dumpsys deviceidle whitelist +com.lead.amoo >/dev/null 2>&1; "
+                            + "cmd appops set com.lead.amoo RUN_IN_BACKGROUND allow >/dev/null 2>&1; "
+                            + "cmd appops set com.lead.amoo RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1", 4000L);
+                } catch (Throwable ignore) { }
+                try {
+                    OfficialAutoBridge.provisionOpenClawBridge(boundPort, boundToken);
+                } catch (Throwable ignore) { }
+            }
+        }, "amoo-bridge-prov");
+        prov.setDaemon(true);
+        prov.start();
         final AtomicInteger seq = new AtomicInteger(1);
         ExecutorService pool = new ThreadPoolExecutor(
                 4, 24, 60L, TimeUnit.SECONDS,

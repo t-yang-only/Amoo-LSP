@@ -157,6 +157,8 @@ final class RouteThinkGate {
                                     + ") think=" + Store.str(cfg, Store.K_THINK, "follow"));
                             return;
                         }
+                        // Ensure local 127.0.0.1:9100 relay is awake (auto-starts after reboot/sleep without PC)
+                        VsBridge.ensureReady(Hook.app());
                         Object tp = getThirdPartClient(cl);
                         Object ret = sThirdPartA0.invoke(tp, p.args[0], p.args[1]);
                         p.setResult(ret);
@@ -212,6 +214,8 @@ final class RouteThinkGate {
                         // Wire-only capability guide injection once per official auto session (never mutates UI bubble)
                         boolean vsOn = Store.bool(cfg, Store.K_VS_SERVER, false);
                         if (vsOn && p.args[1] != null && fGetContent != null) {
+                            // Auto-wake local 127.0.0.1:9100 control plane before cloud invokes stepclaw.exec
+                            VsBridge.ensureReady(Hook.app());
                             String sid = p.args[0] instanceof String ? (String) p.args[0] : "";
                             Object rawObj = fGetContent.invoke(p.args[1]);
                             if (rawObj instanceof String) {
@@ -227,8 +231,14 @@ final class RouteThinkGate {
                                     VsBridge.postAsync(Hook.app(), "/vs/audit/event", ev.toString());
                                 } catch (Throwable ignore) { }
 
-                                if (fCopyDefault != null && !OfficialAutoBridge.hasInjectedSession(sid)) {
-                                    String aug = OfficialAutoBridge.augmentOfficialMessageContent(rawText, true, false);
+                                if (fCopyDefault != null) {
+                                    boolean alreadyInj = OfficialAutoBridge.hasInjectedSession(sid);
+                                    boolean tavilyReady = Store.bool(cfg, Store.K_USE_CUSTOM_SEARCH, true)
+                                            && !Store.str(cfg, Store.K_SEARCH_KEY, "").trim().isEmpty();
+                                    boolean customImgReady = Store.bool(cfg, Store.K_USE_CUSTOM_IMAGE, true)
+                                            && !Store.str(cfg, Store.K_IMAGE_KEY, "").trim().isEmpty();
+                                    String aug = OfficialAutoBridge.augmentOfficialMessageContent(
+                                            rawText, true, alreadyInj, tavilyReady, customImgReady);
                                     if (aug != null && !aug.equals(rawText)) {
                                         // Kotlin Message.copy$default bitmask 253 (0xFD): keep all fields except content (bit 1 = 0)
                                         Object copied = fCopyDefault.invoke(null,
@@ -236,8 +246,10 @@ final class RouteThinkGate {
                                                 Integer.valueOf(253), null);
                                         if (copied != null) {
                                             p.args[1] = copied;
-                                            OfficialAutoBridge.markSessionInjected(sid);
-                                            XposedBridge.log("AmooLsp: official chat.send wire-injected device tools guide sid=" + sid);
+                                            if (!alreadyInj) OfficialAutoBridge.markSessionInjected(sid);
+                                            XposedBridge.log("AmooLsp: official chat.send wire-injected "
+                                                    + (alreadyInj ? "tavily-hint" : "device-tools-guide")
+                                                    + " sid=" + sid + " tavily=" + tavilyReady);
                                         }
                                     }
                                 }

@@ -133,7 +133,7 @@ final class ToolUiGate {
         if ("vs_swipe".equals(nm)) return "滑动屏幕";
         if ("vs_close".equals(nm)) return "关闭虚拟屏";
         if ("vs_draw".equals(nm)) return "生成图片";
-        if ("vs_search".equals(nm)) return "联网搜索";
+        if ("vs_search".equals(nm)) return "Tavily 联网搜索";
         if ("kb_list".equals(nm)) return "浏览知识库";
         if ("kb_read".equals(nm)) return "读取知识库";
         if ("kb_write".equals(nm)) return "写入知识库";

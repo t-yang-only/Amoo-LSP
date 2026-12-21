@@ -94,6 +94,7 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        VsServer.install(getApplicationContext());
         setupEdgeToEdge();
 
         FrameLayout frame = new FrameLayout(this);
@@ -689,8 +690,8 @@ public class SettingsActivity extends Activity {
         labBody.setVisibility(View.GONE);
 
         addDivider(labBody, 0);
-        addSwitchRow(labBody, "虚拟屏本机控制面", "监听 127.0.0.1:9100（token 鉴权），修改后需重启 Amoo",
-                Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addSwitchRow(labBody, "虚拟屏本机控制面", "单包内置无障碍守护 + 零轮询省电待机，开机/打开 Amoo 自动就绪（仅运行虚屏时显示通知）",
+                Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { VsServer.install(getApplicationContext()); refreshStatus(); } });
         addDivider(labBody, 2);
         addSwitchRow(labBody, "关闭虚拟屏时杀掉应用进程", "关=仅关闭虚拟屏与悬浮标并保留应用进程；开=同步 force-stop 结束应用",
                 Store.K_CLOSE_KILL_APP, false, new Runnable() { @Override public void run() { refreshStatus(); } });
