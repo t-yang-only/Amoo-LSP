@@ -13,11 +13,18 @@ import java.net.Socket;
 import java.net.URLDecoder;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Local control plane for multi-virtual-display, headless task push, KB read/write, and Coze relay.
- * Bound strictly to 127.0.0.1 and gated by X-Amoo-Vs token for /vs/* endpoints.
+ * Local control plane for multi-virtual-display, direct local filesystem/CLI tools,
+ * headless task push, KB read/write, official-auto tool bridge (/vs/tool), and Coze relay.
+ * Bound strictly to 127.0.0.1 with bounded thread pool and socket timeouts for long-term stability.
  */
 final class VsServer {
     private static final String TAG = "AmooLsp:VSS";
@@ -41,7 +48,7 @@ final class VsServer {
                 }
                 token = ensureToken(ctx);
                 try {
-                    new ProcessBuilder("su", "-c", "echo '" + token + "' > /data/local/tmp/amoo_vs_token && chmod 644 /data/local/tmp/amoo_vs_token").start();
+                    SuExec.run("echo '" + token + "' > /data/local/tmp/amoo_vs_token && chmod 644 /data/local/tmp/amoo_vs_token", 4000L);
                 } catch (Throwable ignore) { }
                 Log.i(TAG, "token=" + token);
                 serve(ctx);
@@ -61,24 +68,34 @@ final class VsServer {
         return t;
     }
 
-    private static void serve(Context ctx) {
+    private static void serve(final Context ctx) {
         ServerSocket ss = null;
         for (int p = 9100; p <= 9109 && ss == null; p++) {
             try {
-                ss = new ServerSocket(p, 16, InetAddress.getByName("127.0.0.1"));
+                ss = new ServerSocket(p, 32, InetAddress.getByName("127.0.0.1"));
                 port = p;
             } catch (Throwable ignore) { ss = null; }
         }
         if (ss == null) { Log.i(TAG, "no free port 9100-9109"); return; }
         Log.i(TAG, "listening 127.0.0.1:" + port);
+        final AtomicInteger seq = new AtomicInteger(1);
+        ExecutorService pool = new ThreadPoolExecutor(
+                4, 24, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<Runnable>(64),
+                new ThreadFactory() {
+                    @Override public Thread newThread(Runnable r) {
+                        Thread th = new Thread(r, "amoo-vss-" + seq.getAndIncrement());
+                        th.setDaemon(true);
+                        return th;
+                    }
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy());
         while (true) {
             try {
                 final Socket s = ss.accept();
-                Thread h = new Thread(new Runnable() {
+                pool.execute(new Runnable() {
                     @Override public void run() { handle(ctx, s); }
                 });
-                h.setDaemon(true);
-                h.start();
             } catch (Throwable t) {
                 Log.i(TAG, "accept failed " + t);
                 try { Thread.sleep(300L); } catch (InterruptedException ignored) { }
@@ -112,6 +129,7 @@ final class VsServer {
 
     private static void handle(Context ctx, Socket s) {
         try {
+            s.setSoTimeout(30000);
             java.io.InputStream in = s.getInputStream();
             String line = readLine(in);
             if (line == null) return;
@@ -131,6 +149,7 @@ final class VsServer {
 
             if (path.startsWith("/v3/") || path.startsWith("/v1/")) {
                 if (isPost && path.endsWith("/v1/files/upload")) {
+                    s.setSoTimeout(60000);
                     byte[] raw = readRawBody(in, headers, 20 * 1024 * 1024);
                     ChatRelay.Reply rep = ChatRelay.handleFileUpload(ctx, headers, raw);
                     respondRaw(s, rep.code, rep.type, rep.body);
@@ -138,6 +157,7 @@ final class VsServer {
                 }
                 String body = isPost ? readBody(in, headers) : "";
                 if (path.endsWith("/v3/chat") || path.endsWith("/v3/chat/submit_tool_outputs")) {
+                    s.setSoTimeout(0); // SSE streaming may run for several minutes during multi-step tool loops
                     ChatRelay.handleChat(ctx, s.getOutputStream(), body, query);
                 } else {
                     ChatRelay.Reply rep = ChatRelay.route(ctx, isPost ? "POST" : "GET", path, query, body);
@@ -203,6 +223,21 @@ final class VsServer {
         try { return Integer.parseInt(v.trim()); } catch (Throwable ignore) { return def; }
     }
 
+    private static double argDouble(Map<String, String> p, JSONObject jb, String k, double def) {
+        if (jb != null && jb.has(k) && !jb.isNull(k)) {
+            try { return Double.parseDouble(String.valueOf(jb.opt(k)).trim()); } catch (Throwable ignore) { }
+        }
+        String v = p.get(k);
+        if (v == null || v.isEmpty()) return def;
+        try { return Double.parseDouble(v.trim()); } catch (Throwable ignore) { return def; }
+    }
+
+    private static boolean hasArg(Map<String, String> p, JSONObject jb, String k) {
+        if (jb != null && jb.has(k) && !jb.isNull(k)) return true;
+        String v = p.get(k);
+        return v != null && !v.isEmpty();
+    }
+
     private static boolean argBool(Map<String, String> p, JSONObject jb, String k, boolean def) {
         if (jb != null && jb.has(k)) return jb.optBoolean(k, def);
         String v = p.get(k);
@@ -212,9 +247,35 @@ final class VsServer {
 
     private static String route(Context ctx, String path, Map<String, String> p, JSONObject jb) {
         int slot = argInt(p, jb, "slot", 0);
-        if ("/vs/ping".equals(path)) return "{\"ok\":true,\"server\":true,\"build\":\"amoo-vs-0.3\",\"port\":" + port + ",\"slots\":" + VsScreen.slotCount() + "}";
+        if ("/vs/ping".equals(path)) return "{\"ok\":true,\"server\":true,\"build\":\"amoo-vs-0.4\",\"port\":" + port + ",\"slots\":" + VsScreen.slotCount() + "}";
         if ("/vs/status".equals(path)) return VsScreen.status(slot);
         if ("/vs/list".equals(path)) return VsScreen.listJson();
+
+        // Unified tool dispatch + schema export for official auto AgentBus bridge & VsMcpService
+        if ("/vs/tools".equals(path)) return ChatRelay.exportToolsCatalogJson(ctx);
+        if ("/vs/tool".equals(path)) {
+            String name = arg(p, jb, "name");
+            String argsStr = "{}";
+            if (jb != null && jb.has("arguments") && !jb.isNull("arguments")) {
+                Object aObj = jb.opt("arguments");
+                argsStr = aObj instanceof String ? (String) aObj : String.valueOf(aObj);
+            } else if (arg(p, jb, "args") != null) {
+                argsStr = arg(p, jb, "args");
+            }
+            return ChatRelay.execTool(ctx, name == null ? "" : name.trim(), argsStr);
+        }
+
+        // ---- Direct Local Filesystem & System CLI Tools (Zero Virtual Display!) ----
+        if ("/vs/fs/list".equals(path)) return FsTools.list(arg(p, jb, "path"), argBool(p, jb, "recursive", false), argInt(p, jb, "max_depth", 2), argInt(p, jb, "limit", 120));
+        if ("/vs/fs/move".equals(path)) return FsTools.move(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
+        if ("/vs/fs/copy".equals(path)) return FsTools.copy(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
+        if ("/vs/fs/mkdir".equals(path)) return FsTools.mkdir(arg(p, jb, "path"));
+        if ("/vs/fs/delete".equals(path)) return FsTools.delete(ctx, arg(p, jb, "path"), argBool(p, jb, "recursive", false));
+        if ("/vs/fs/read".equals(path)) return FsTools.read(arg(p, jb, "path"), argInt(p, jb, "max_chars", 32000));
+        if ("/vs/fs/write".equals(path)) return FsTools.write(ctx, arg(p, jb, "path"), arg(p, jb, "content"), argBool(p, jb, "append", false));
+        if ("/vs/fs/search".equals(path)) return FsTools.search(arg(p, jb, "query"), arg(p, jb, "dir"), arg(p, jb, "type"), argInt(p, jb, "max_results", 40));
+        if ("/vs/sys/cmd".equals(path)) return FsTools.sysCmd(arg(p, jb, "cmd"), argInt(p, jb, "timeout_sec", 12));
+
         if ("/vs/create".equals(path)) {
             boolean forceNew = argBool(p, jb, "new", false);
             return VsScreen.createSlot(ctx, slot, forceNew, argInt(p, jb, "w", 0), argInt(p, jb, "h", 0), argInt(p, jb, "d", 0));
@@ -225,25 +286,42 @@ final class VsServer {
         if ("/vs/launch".equals(path)) return VsScreen.launch(ctx, slot, arg(p, jb, "pkg"));
         if ("/vs/see".equals(path)) return VsScreen.see(ctx, slot);
         if ("/vs/tap".equals(path)) {
-            String fx = p.get("fx"), fy = p.get("fy");
-            if (fx != null && fy != null) return VsScreen.inputSlot(slot, "tap", pxX(slot, fx), pxY(slot, fy));
-            if (p.get("x") != null && p.get("y") != null) return VsScreen.inputSlot(slot, "tap", num(p, "x"), num(p, "y"));
             String text = arg(p, jb, "text"), desc = arg(p, jb, "desc");
-            if (text != null || desc != null) {
-                int[] b = VsUi.find(VsScreen.activeDisplay(slot),
-                        text == null ? "" : text, desc == null ? "" : desc);
-                if (b == null) return "{\"ok\":false,\"error\":\"找不到控件: "
-                        + VsScreen.esc(text == null ? desc : text) + "\"}";
-                int cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
-                return VsScreen.inputSlot(slot, "tap", String.valueOf(cx), String.valueOf(cy));
-            }
-            return "{\"ok\":false,\"error\":\"需要 fx/fy、x/y 或 text/desc\"}";
+            boolean hasFx = hasArg(p, jb, "fx") && hasArg(p, jb, "fy");
+            boolean hasXy = hasArg(p, jb, "x") && hasArg(p, jb, "y");
+            return VsCmd.dualTap(ctx, slot, text, desc,
+                    hasFx, argDouble(p, jb, "fx", -1), argDouble(p, jb, "fy", -1),
+                    hasXy, argInt(p, jb, "x", -1), argInt(p, jb, "y", -1));
         }
         if ("/vs/nodes".equals(path)) {
+            VsScreen.ensureSlotDisplaySynced(slot);
             int did = VsScreen.activeDisplay(slot);
             if (p.get("all") != null) did = -1;
             else if (p.get("d") != null) did = n(p, "d");
             return VsUi.dump(did);
+        }
+        if ("/vs/attach_real".equals(path)) {
+            return VsScreen.attachRealScreen(ctx, slot, arg(p, jb, "app"));
+        }
+        if ("/vs/wait/status".equals(path)) return UserWaitGate.statusJson();
+        if ("/vs/wait/resume".equals(path)) return UserWaitGate.resumeActive(false, arg(p, jb, "note"));
+        if ("/vs/wait/cancel".equals(path)) return UserWaitGate.resumeActive(true, arg(p, jb, "note"));
+        if ("/vs/ask/pending".equals(path)) return AskUserGate.pendingJson();
+        if ("/vs/ask/ack".equals(path)) {
+            return AskUserGate.onNativeAck(arg(p, jb, "requestId"),
+                    argBool(p, jb, "shown", false), arg(p, jb, "error"));
+        }
+        if ("/vs/ask/reply".equals(path)) {
+            org.json.JSONArray ans = jb != null ? jb.optJSONArray("answers") : null;
+            if (ans == null) {
+                String single = arg(p, jb, "answer");
+                if (single != null && !single.isEmpty()) {
+                    ans = new org.json.JSONArray();
+                    ans.put(single);
+                }
+            }
+            return AskUserGate.onReply(arg(p, jb, "requestId"), ans,
+                    argBool(p, jb, "cancelled", false), arg(p, jb, "via"));
         }
         if ("/vs/snapshot".equals(path)) {
             int did = VsScreen.activeDisplay(slot);
@@ -280,7 +358,7 @@ final class VsServer {
         if ("/vs/key".equals(path)) return VsScreen.inputSlot(slot, "keyevent", num(p, "keycode"));
         if ("/vs/type".equals(path)) {
             String text = arg(p, jb, "text");
-            return VsScreen.type(ctx, slot, text == null ? "" : text);
+            return VsScreen.type(ctx, slot, text == null ? "" : text, argBool(p, jb, "clear", false));
         }
         if ("/vs/pinch".equals(path)) {
             int cx = n(p, "cx") > 0 ? n(p, "cx") : VsScreen.screenW(slot) / 2;
@@ -291,7 +369,10 @@ final class VsServer {
         }
         if ("/vs/close".equals(path)) {
             boolean all = argBool(p, jb, "all", false);
-            return VsScreen.closeSlot(slot, all);
+            Boolean killApp = hasArg(p, jb, "kill_app")
+                    ? Boolean.valueOf(argBool(p, jb, "kill_app", false))
+                    : null;
+            return VsScreen.closeSlot(ctx, slot, all, killApp);
         }
 
         // ---- 熄屏后台任务推送 API ----
@@ -357,12 +438,12 @@ final class VsServer {
     }
 
     private static String pxX(int slot, String frac) {
-        try { return String.valueOf((int) (Math.min(1f, Math.max(0f, Float.parseFloat(frac))) * VsScreen.screenW(slot))); }
+        try { return String.valueOf(VsCmd.normalizeCoordToPx(Double.parseDouble(frac), VsScreen.screenW(slot), null)); }
         catch (Throwable ignore) { return "0"; }
     }
 
     private static String pxY(int slot, String frac) {
-        try { return String.valueOf((int) (Math.min(1f, Math.max(0f, Float.parseFloat(frac))) * VsScreen.screenH(slot))); }
+        try { return String.valueOf(VsCmd.normalizeCoordToPx(Double.parseDouble(frac), VsScreen.screenH(slot), null)); }
         catch (Throwable ignore) { return "0"; }
     }
 

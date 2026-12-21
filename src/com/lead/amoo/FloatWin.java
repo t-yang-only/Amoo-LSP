@@ -39,8 +39,16 @@ final class FloatWin {
     private static Context appCtx;
     private static WindowManager wm;
     private static View miniView;
+    private static View miniDot;
+    private static TextView miniAlertBadge;
     private static TextView miniBadge;
+    private static View miniAlertPillView;
+    private static WindowManager.LayoutParams miniAlertPillLp;
+    private static ValueAnimator pulseAnim;
     private static View winRoot;
+    private static LinearLayout attentionBanner;
+    private static LinearLayout closeChoiceBar;
+    private static View pvFrameRef;
     private static ImageView preview;
     private static TextView previewPlaceholder;
     private static TextView bReal;
@@ -49,6 +57,13 @@ final class FloatWin {
     private static WindowManager.LayoutParams lp;
     private static volatile boolean shown = false;
     private static volatile boolean expanded = false;
+    private static volatile boolean attentionActive = false;
+    private static volatile String attentionKind = "";
+    private static volatile String attentionTitle = "";
+    private static volatile String attentionMessage = "";
+    private static volatile boolean attentionCanPullReal = false;
+    private static volatile Runnable attentionOnDone = null;
+    private static volatile Runnable attentionOnCancel = null;
     private static int pvW = 500, pvH = 1080;
     private static int savedMiniX = -1, savedMiniY = -1;
     private static int savedWinX = -1, savedWinY = -1;
@@ -61,9 +76,66 @@ final class FloatWin {
     private FloatWin() { }
 
     static boolean isShown() { return shown; }
+    static boolean hasAttention() { return attentionActive; }
     private static volatile boolean forced = false;
     static boolean isForced() { return forced; }
-    static void force(boolean f) { forced = f; if (!f) hide(); }
+    static void force(boolean f) { forced = f; if (!f && !attentionActive) hide(); }
+
+    /**
+     * 在悬浮图标上展示高辨识度提醒标志（脉冲 ! 徽章 + 侧边提示胶囊；展开时置顶显示人工操作横幅）。
+     * 用于密码/验证码输入、未完整声明支付确认、待选问题、权限审批等等待人工介入场景。
+     */
+    static void setAttention(final Context c, final String kind, final String title, final String message,
+                             final boolean canPullReal, final Runnable onDone, final Runnable onCancel) {
+        attentionKind = kind == null ? "confirm" : kind;
+        attentionTitle = (title == null || title.isEmpty()) ? UserWaitGate.defaultTitle(attentionKind) : title;
+        attentionMessage = message == null ? "" : message;
+        attentionCanPullReal = canPullReal;
+        attentionOnDone = onDone;
+        attentionOnCancel = onCancel;
+        attentionActive = true;
+
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                if (c != null) showOnMain(c);
+                if (!shown) return;
+                if (expanded) {
+                    rebuildAttentionBanner();
+                } else {
+                    refreshMiniAttentionState();
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else new Handler(Looper.getMainLooper()).post(r);
+    }
+
+    static void clearAttention() {
+        attentionActive = false;
+        attentionKind = "";
+        attentionTitle = "";
+        attentionMessage = "";
+        attentionCanPullReal = false;
+        attentionOnDone = null;
+        attentionOnCancel = null;
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                stopPulse();
+                removeMiniAlertPill();
+                if (!shown) return;
+                if (expanded) {
+                    rebuildAttentionBanner();
+                } else {
+                    refreshMiniAttentionState();
+                }
+                if (!forced && VsScreen.slotCount() == 0) {
+                    hideOnMain();
+                }
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else new Handler(Looper.getMainLooper()).post(r);
+    }
 
     static void show(final Context c) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -93,6 +165,11 @@ final class FloatWin {
     }
 
     private static synchronized void showOnMain(Context c) {
+        // Race guard: never allow a stale watchdog tick to resurrect the floating icon after all displays closed!
+        if (!forced && !attentionActive && VsScreen.slotCount() == 0) {
+            if (shown) hideOnMain();
+            return;
+        }
         if (shown) {
             updateMiniBadge();
             return;
@@ -161,11 +238,13 @@ final class FloatWin {
         return appCtx.getResources().getDisplayMetrics();
     }
 
-    /** 最小悬浮球：去掉一切深色厚边框，直接干净呈现应用圆角图标 + 轻描边在线绿点。 */
+    /** 最小悬浮球：去掉一切深色厚边框，直接干净呈现应用圆角图标 + 在线绿点 / 人工介入提醒标志（脉冲 ! + 胶囊提示）。 */
     private static void addMini() {
-        try { if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; } } catch (Throwable ignore) { }
+        stopPulse();
+        removeMiniAlertPill();
+        try { if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; miniDot = null; miniAlertBadge = null; } } catch (Throwable ignore) { }
         DisplayMetrics m = dm();
-        final int boxSize = dp(52);
+        final int boxSize = dp(54);
         final int iconSize = dp(46);
 
         FrameLayout wrap = new FrameLayout(appCtx);
@@ -194,6 +273,24 @@ final class FloatWin {
         dotLp.topMargin = dp(2);
         dotLp.rightMargin = dp(2);
         wrap.addView(dot, dotLp);
+        miniDot = dot;
+
+        // High-visibility pulsing '!' attention badge for password/payment/choice/approval wait
+        TextView alert = new TextView(appCtx);
+        alert.setText("!");
+        alert.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        alert.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        alert.setTextColor(0xFFFFFFFF);
+        alert.setGravity(Gravity.CENTER);
+        alert.setIncludeFontPadding(false);
+        alert.setElevation(dp(6));
+        alert.setVisibility(View.GONE);
+        FrameLayout.LayoutParams aLp = new FrameLayout.LayoutParams(dp(19), dp(19));
+        aLp.gravity = Gravity.TOP | Gravity.END;
+        aLp.topMargin = dp(0);
+        aLp.rightMargin = dp(0);
+        wrap.addView(alert, aLp);
+        miniAlertBadge = alert;
 
         // Multi-VD count badge (shown only when >1 virtual displays are active)
         TextView badge = new TextView(appCtx);
@@ -232,6 +329,7 @@ final class FloatWin {
                             lp.y = Math.max(dp(48), Math.min(dm0.heightPixels - boxSize - dp(64), sy + dy));
                             savedMiniX = lp.x; savedMiniY = lp.y;
                             try { wm.updateViewLayout(v, lp); } catch (Throwable ignore) { }
+                            updateMiniAlertPillPosition();
                         }
                         return true;
                     }
@@ -265,6 +363,143 @@ final class FloatWin {
         wm.addView(wrap, l);
         miniView = wrap;
         lp = l;
+        refreshMiniAttentionState();
+    }
+
+    private static int attentionAccentColor() {
+        if (UserWaitGate.KIND_PAYMENT.equals(attentionKind)) return 0xFFFF4D4F; // coral red for payment
+        return 0xFFFF9F0A; // warm amber for password / captcha / choice / approval
+    }
+
+    private static void stopPulse() {
+        try { if (pulseAnim != null) { pulseAnim.cancel(); pulseAnim = null; } } catch (Throwable ignore) { }
+        try {
+            if (miniAlertBadge != null) {
+                miniAlertBadge.setScaleX(1f);
+                miniAlertBadge.setScaleY(1f);
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    private static void removeMiniAlertPill() {
+        try {
+            if (miniAlertPillView != null && wm != null) {
+                wm.removeView(miniAlertPillView);
+            }
+        } catch (Throwable ignore) { }
+        miniAlertPillView = null;
+        miniAlertPillLp = null;
+    }
+
+    private static void refreshMiniAttentionState() {
+        if (miniView == null || miniDot == null || miniAlertBadge == null) return;
+        if (!attentionActive) {
+            stopPulse();
+            removeMiniAlertPill();
+            miniAlertBadge.setVisibility(View.GONE);
+            miniDot.setVisibility(View.VISIBLE);
+            return;
+        }
+        int col = attentionAccentColor();
+        miniDot.setVisibility(View.GONE);
+        miniAlertBadge.setBackground(UiStyle.rounded(appCtx, col, 99, 0xEEFFFFFF, 1.5f));
+        miniAlertBadge.setVisibility(View.VISIBLE);
+        stopPulse();
+        try {
+            ValueAnimator va = ValueAnimator.ofFloat(1.0f, 1.22f);
+            va.setDuration(680);
+            va.setRepeatCount(ValueAnimator.INFINITE);
+            va.setRepeatMode(ValueAnimator.REVERSE);
+            va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                @Override public void onAnimationUpdate(ValueAnimator anim) {
+                    if (miniAlertBadge == null || !attentionActive) return;
+                    float s = ((Float) anim.getAnimatedValue()).floatValue();
+                    miniAlertBadge.setScaleX(s);
+                    miniAlertBadge.setScaleY(s);
+                }
+            });
+            va.start();
+            pulseAnim = va;
+        } catch (Throwable ignore) { }
+        showOrUpdateMiniAlertPill();
+    }
+
+    private static void showOrUpdateMiniAlertPill() {
+        if (!attentionActive || appCtx == null || wm == null || expanded) {
+            removeMiniAlertPill();
+            return;
+        }
+        try {
+            removeMiniAlertPill();
+            int col = attentionAccentColor();
+            LinearLayout pill = new LinearLayout(appCtx);
+            pill.setOrientation(LinearLayout.HORIZONTAL);
+            pill.setGravity(Gravity.CENTER_VERTICAL);
+            int stroke = (col & 0x00FFFFFF) | 0x99000000;
+            pill.setBackground(UiStyle.rippleRounded(appCtx, 0xF017181D, 18, stroke, 1.1f));
+            pill.setPadding(dp(10), dp(7), dp(11), dp(7));
+            pill.setElevation(dp(8));
+
+            View dot = new View(appCtx);
+            dot.setBackground(UiStyle.rounded(appCtx, col, 99, 0, 0));
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(7), dp(7));
+            dlp.rightMargin = dp(6);
+            pill.addView(dot, dlp);
+
+            TextView tv = new TextView(appCtx);
+            String label = UserWaitGate.shortBadgeLabel(attentionKind);
+            tv.setText(label + (attentionOnDone != null ? " · 点此继续" : ""));
+            tv.setTextColor(0xFFFDFDFD);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            tv.setTypeface(UiStyle.medium());
+            tv.setSingleLine(true);
+            tv.setIncludeFontPadding(false);
+            pill.addView(tv, new LinearLayout.LayoutParams(WRAP, WRAP));
+
+            pill.setClickable(true);
+            pill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { expand(); }
+            });
+
+            pill.measure(View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            int pillW = Math.max(dp(100), pill.getMeasuredWidth());
+            int pillH = Math.max(dp(32), pill.getMeasuredHeight());
+
+            WindowManager.LayoutParams pl = new WindowManager.LayoutParams();
+            pl.type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY;
+            pl.format = PixelFormat.TRANSLUCENT;
+            pl.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS;
+            pl.gravity = Gravity.TOP | Gravity.START;
+            pl.width = pillW;
+            pl.height = pillH;
+            positionAlertPillLp(pl, pillW, pillH);
+            wm.addView(pill, pl);
+            miniAlertPillView = pill;
+            miniAlertPillLp = pl;
+        } catch (Throwable t) {
+            Log.w("AmooLsp", "FloatWin.alertPill: " + t);
+        }
+    }
+
+    private static void positionAlertPillLp(WindowManager.LayoutParams pl, int pillW, int pillH) {
+        DisplayMetrics m = dm();
+        int box = dp(54);
+        int mx = lp != null ? lp.x : savedMiniX;
+        int my = lp != null ? lp.y : savedMiniY;
+        boolean onRight = (mx + box / 2) >= (m.widthPixels / 2);
+        pl.x = onRight
+                ? Math.max(dp(8), mx - pillW - dp(6))
+                : Math.min(m.widthPixels - pillW - dp(8), mx + box + dp(6));
+        pl.y = Math.max(dp(48), my + (box - pillH) / 2);
+    }
+
+    private static void updateMiniAlertPillPosition() {
+        if (miniAlertPillView == null || miniAlertPillLp == null || wm == null) return;
+        try {
+            positionAlertPillLp(miniAlertPillLp, miniAlertPillLp.width, miniAlertPillLp.height);
+            wm.updateViewLayout(miniAlertPillView, miniAlertPillLp);
+        } catch (Throwable ignore) { }
     }
 
     private static void snapMiniToEdge(final View v, final int boxSize) {
@@ -284,6 +519,7 @@ final class FloatWin {
                     lp.x = ((Integer) anim.getAnimatedValue()).intValue();
                     savedMiniX = lp.x;
                     try { wm.updateViewLayout(v, lp); } catch (Throwable ignore) { }
+                    updateMiniAlertPillPosition();
                 }
             });
             va.start();
@@ -344,9 +580,126 @@ final class FloatWin {
         }
     }
 
+    private static void rebuildAttentionBanner() {
+        if (attentionBanner == null || appCtx == null) return;
+        attentionBanner.removeAllViews();
+        if (!attentionActive) {
+            attentionBanner.setVisibility(View.GONE);
+            if (pvFrameRef != null) pvFrameRef.setVisibility(View.VISIBLE);
+            return;
+        }
+        attentionBanner.setVisibility(View.VISIBLE);
+        int col = attentionAccentColor();
+        int bgCol = (col & 0x00FFFFFF) | 0x22000000;
+        int strokeCol = (col & 0x00FFFFFF) | 0x66000000;
+        attentionBanner.setBackground(UiStyle.rounded(appCtx, bgCol, 14, strokeCol, 1f));
+        attentionBanner.setPadding(dp(10), dp(9), dp(10), dp(9));
+
+        LinearLayout hdr = new LinearLayout(appCtx);
+        hdr.setOrientation(LinearLayout.HORIZONTAL);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+
+        View alertDot = new View(appCtx);
+        alertDot.setBackground(UiStyle.rounded(appCtx, col, 99, 0, 0));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dlp.rightMargin = dp(7);
+        hdr.addView(alertDot, dlp);
+
+        TextView ttl = new TextView(appCtx);
+        ttl.setText(attentionTitle);
+        ttl.setTextColor(0xFFFFFFFF);
+        ttl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        ttl.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        ttl.setMaxLines(2);
+        ttl.setEllipsize(TextUtils.TruncateAt.END);
+        hdr.addView(ttl, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        attentionBanner.addView(hdr, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        if (attentionMessage != null && !attentionMessage.isEmpty()) {
+            TextView msg = new TextView(appCtx);
+            msg.setText(attentionMessage);
+            msg.setTextColor(UiStyle.TEXT_SECONDARY);
+            msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.2f);
+            msg.setMaxLines(4);
+            msg.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            mlp.topMargin = dp(5);
+            attentionBanner.addView(msg, mlp);
+        }
+
+        if (attentionOnDone != null || attentionOnCancel != null || attentionCanPullReal) {
+            LinearLayout actRow = new LinearLayout(appCtx);
+            actRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            rlp.topMargin = dp(8);
+            int btnH = dp(32);
+
+            if (attentionCanPullReal && !VsScreen.pulled && VsScreen.displayId() >= 0) {
+                TextView bPull = new TextView(appCtx);
+                styleChip(bPull, false, false);
+                bPull.setText("拉到真屏");
+                bPull.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        new Thread(new Runnable() { public void run() {
+                            VsScreen.moveTask(VsScreen.displayId(), 0);
+                        } }).start();
+                    }
+                });
+                LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, btnH, 1f);
+                plp.rightMargin = dp(4);
+                actRow.addView(bPull, plp);
+            }
+
+            if (attentionOnCancel != null) {
+                final Runnable cbCancel = attentionOnCancel;
+                TextView bCan = new TextView(appCtx);
+                styleChip(bCan, false, true);
+                bCan.setText("取消");
+                bCan.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        clearAttention();
+                        new Thread(cbCancel).start();
+                    }
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, btnH, 0.8f);
+                clp.rightMargin = dp(4);
+                actRow.addView(bCan, clp);
+            }
+
+            if (attentionOnDone != null) {
+                final Runnable cbDone = attentionOnDone;
+                TextView bDone = new TextView(appCtx);
+                bDone.setText("已完成，继续");
+                bDone.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f);
+                bDone.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                bDone.setTextColor(UiStyle.ACCENT_DARK);
+                bDone.setGravity(Gravity.CENTER);
+                bDone.setSingleLine(true);
+                bDone.setIncludeFontPadding(false);
+                bDone.setBackground(UiStyle.rippleRounded(appCtx, UiStyle.ACCENT, 10, 0, 0));
+                bDone.setClickable(true);
+                bDone.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        clearAttention();
+                        new Thread(cbDone).start();
+                    }
+                });
+                actRow.addView(bDone, new LinearLayout.LayoutParams(0, btnH, 1.35f));
+            }
+            attentionBanner.addView(actRow, rlp);
+        }
+
+        // If no virtual display is running at all, hide empty preview box so card stays sleek & compact
+        if (pvFrameRef != null) {
+            pvFrameRef.setVisibility(VsScreen.slotCount() > 0 ? View.VISIBLE : View.GONE);
+        }
+    }
+
     private static void expand() {
         try {
-            if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; }
+            stopPulse();
+            removeMiniAlertPill();
+            if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; miniDot = null; miniAlertBadge = null; }
             DisplayMetrics m = dm();
             int ratioW = VsScreen.screenW() > 0 ? VsScreen.screenW() : m.widthPixels;
             int ratioH = VsScreen.screenH() > 0 ? VsScreen.screenH() : m.heightPixels;
@@ -435,7 +788,13 @@ final class FloatWin {
             styleChip(bClose, false, true);
             bClose.setText("关闭");
             bClose.setOnClickListener(new View.OnClickListener() {
-                @Override public void onClick(View v) { closeAll(); }
+                @Override public void onClick(View v) {
+                    if (closeChoiceBar != null) {
+                        closeChoiceBar.setVisibility(closeChoiceBar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                    } else {
+                        closeAllWithOption(false);
+                    }
+                }
             });
 
             int chipH = dp(30);
@@ -459,11 +818,46 @@ final class FloatWin {
             chrome.addView(slotBar, sblp);
             rebuildSlotBar();
 
+            // Inline close-choice strip: let user freely pick keep-process vs kill-process (both close display & float icon!)
+            closeChoiceBar = new LinearLayout(appCtx);
+            closeChoiceBar.setOrientation(LinearLayout.HORIZONTAL);
+            closeChoiceBar.setGravity(Gravity.CENTER_VERTICAL);
+            closeChoiceBar.setVisibility(View.GONE);
+            TextView bKeep = new TextView(appCtx);
+            styleChip(bKeep, false, false);
+            bKeep.setText("仅关虚屏");
+            bKeep.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+            bKeep.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { closeAllWithOption(false); }
+            });
+            TextView bKill = new TextView(appCtx);
+            styleChip(bKill, false, true);
+            bKill.setText("关闭并杀进程");
+            bKill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f);
+            bKill.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { closeAllWithOption(true); }
+            });
+            LinearLayout.LayoutParams k1 = new LinearLayout.LayoutParams(0, dp(28), 1f);
+            k1.rightMargin = dp(4);
+            closeChoiceBar.addView(bKeep, k1);
+            closeChoiceBar.addView(bKill, new LinearLayout.LayoutParams(0, dp(28), 1.15f));
+            LinearLayout.LayoutParams ccbLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            ccbLp.topMargin = dp(5);
+            chrome.addView(closeChoiceBar, ccbLp);
+
             LinearLayout.LayoutParams crlp = new LinearLayout.LayoutParams(MATCH, WRAP);
             crlp.bottomMargin = dp(6);
             root.addView(chrome, crlp);
 
+            attentionBanner = new LinearLayout(appCtx);
+            attentionBanner.setOrientation(LinearLayout.VERTICAL);
+            attentionBanner.setVisibility(View.GONE);
+            LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            ablp.bottomMargin = dp(6);
+            root.addView(attentionBanner, ablp);
+
             FrameLayout pvFrame = new FrameLayout(appCtx);
+            pvFrameRef = pvFrame;
             pvFrame.setBackground(UiStyle.rounded(appCtx, 0xFF1B1D24, 16, 0x1AFFFFFF, 0.8f));
             UiStyle.clipRounded(pvFrame, UiStyle.dpf(appCtx, 16));
 
@@ -493,6 +887,7 @@ final class FloatWin {
             });
             pvFrame.addView(preview, new FrameLayout.LayoutParams(MATCH, MATCH));
             root.addView(pvFrame, new LinearLayout.LayoutParams(pvW, pvH));
+            rebuildAttentionBanner();
 
             // Immediately paint cached frame BEFORE addView so there is zero dark/blank placeholder flash!
             lastRenderedSlot = -1;
@@ -524,7 +919,7 @@ final class FloatWin {
     private static void collapse() {
         try { if (listView != null) { wm.removeView(listView); listView = null; } } catch (Throwable ignore) { }
         try { if (winRoot != null) { wm.removeView(winRoot); winRoot = null; } } catch (Throwable ignore) { }
-        preview = null; previewPlaceholder = null; bReal = null; slotBar = null; expanded = false;
+        preview = null; previewPlaceholder = null; bReal = null; slotBar = null; attentionBanner = null; closeChoiceBar = null; pvFrameRef = null; expanded = false;
         try { addMini(); } catch (Throwable ignore) { }
     }
 
@@ -672,11 +1067,17 @@ final class FloatWin {
         } catch (Throwable t) { Log.w("AmooLsp", "FloatWin.taskList: " + t); }
     }
 
-    private static void closeAll() {
+    private static void closeAllWithOption(final boolean killApp) {
+        final Context c = appCtx;
+        forced = false;
         new Thread(new Runnable() { public void run() {
-            try { VsScreen.closeAll(); } catch (Throwable ignore) { }
+            try { VsScreen.closeAll(c, Boolean.valueOf(killApp)); } catch (Throwable ignore) { }
             try { hide(); } catch (Throwable ignore) { }
         } }).start();
+    }
+
+    private static void closeAll() {
+        closeAllWithOption(false);
     }
 
     static void toggle() {
@@ -697,10 +1098,12 @@ final class FloatWin {
 
     private static synchronized void hideOnMain() {
         try { if (h != null && tick != null) h.removeCallbacks(tick); } catch (Throwable ignore) { }
+        stopPulse();
+        removeMiniAlertPill();
         removeList();
-        try { if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; } } catch (Throwable ignore) { }
+        try { if (miniView != null) { wm.removeView(miniView); miniView = null; miniBadge = null; miniDot = null; miniAlertBadge = null; } } catch (Throwable ignore) { }
         try { if (winRoot != null) { wm.removeView(winRoot); winRoot = null; } } catch (Throwable ignore) { }
-        preview = null; previewPlaceholder = null; bReal = null; slotBar = null;
+        preview = null; previewPlaceholder = null; bReal = null; slotBar = null; attentionBanner = null; closeChoiceBar = null; pvFrameRef = null;
         shown = false; expanded = false;
     }
 

@@ -44,6 +44,7 @@ public class SettingsActivity extends Activity {
 
     private TextView modelNameView;
     private TextView levelBadgeView;
+    private TextView permBadgeView;
 
     private TextView statusRouteDot;
     private TextView statusImageDot;
@@ -267,7 +268,7 @@ public class SettingsActivity extends Activity {
 
     private void buildModelCard(LinearLayout root) {
         LinearLayout card = card();
-        addSectionHeader(card, "模型与思考", null);
+        addSectionHeader(card, "模型、思考与权限", null);
 
         LinearLayout tile = new LinearLayout(this);
         tile.setOrientation(LinearLayout.HORIZONTAL);
@@ -307,8 +308,15 @@ public class SettingsActivity extends Activity {
         levelBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         levelBadgeView.setPadding(dp(10), dp(5), dp(10), dp(5));
         LinearLayout.LayoutParams lblp = new LinearLayout.LayoutParams(WRAP, WRAP);
-        lblp.leftMargin = dp(10);
+        lblp.leftMargin = dp(8);
         tile.addView(levelBadgeView, lblp);
+
+        permBadgeView = UiStyle.pillBadge(this, "替我批准", UiStyle.TEXT_SECONDARY, UiStyle.BG_INPUT, UiStyle.STROKE_CARD);
+        permBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        permBadgeView.setPadding(dp(9), dp(5), dp(9), dp(5));
+        LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        pblp.leftMargin = dp(6);
+        tile.addView(permBadgeView, pblp);
 
         ImageView chev = new ImageView(this);
         chev.setImageDrawable(UiStyle.icon(this, UiStyle.ICON_CHEVRON_RIGHT, UiStyle.TEXT_SECONDARY, 16));
@@ -317,7 +325,7 @@ public class SettingsActivity extends Activity {
         tile.addView(chev, clp);
 
         card.addView(tile, new LinearLayout.LayoutParams(MATCH, WRAP));
-        addNote(card, "点按打开底部面板，快速切换模型、推理强度与上下文上限（auto = 跟随 App 默认）。");
+        addNote(card, "点按打开底部面板，快速切换模型、推理强度、权限控制（请求批准/接受编辑/替我批准/完全访问）与上下文上限。");
         root.addView(card);
     }
 
@@ -543,6 +551,9 @@ public class SettingsActivity extends Activity {
         addSwitchRow(labBody, "虚拟屏本机控制面", "监听 127.0.0.1:9100（token 鉴权），修改后需重启 Amoo",
                 Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { refreshStatus(); } });
         addDivider(labBody, 2);
+        addSwitchRow(labBody, "关闭虚拟屏时杀掉应用进程", "关=仅关闭虚拟屏与悬浮标并保留应用进程；开=同步 force-stop 结束应用",
+                Store.K_CLOSE_KILL_APP, false, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addDivider(labBody, 2);
         addSwitchRow(labBody, "网络取证探针", "记录 REST / WebSocket 帧到 amoo_net.log，日常建议关闭",
                 Store.K_NET_PROBE, false, new Runnable() { @Override public void run() { refreshStatus(); } });
         addDivider(labBody, 2);
@@ -641,6 +652,16 @@ public class SettingsActivity extends Activity {
                 levelBadgeView.setBackground(UiStyle.rounded(this,
                         isMax ? 0x2AFFC46B : (active ? UiStyle.ACCENT_SOFT : UiStyle.BG_INPUT), 99,
                         isMax ? 0x70FFC46B : (active ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD), 0.9f));
+            }
+
+            if (permBadgeView != null) {
+                String pm = PermissionGate.normalizeMode(Store.str(c, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW));
+                permBadgeView.setText(PermissionGate.modeLabel(pm));
+                int col = PermissionGate.MODE_ASK.equals(pm) ? 0xFFFFB74D
+                        : (PermissionGate.MODE_ACCEPT_EDITS.equals(pm) ? 0xFF64B5F6
+                        : (PermissionGate.MODE_FULL_ACCESS.equals(pm) ? 0xFFFF6B6B : UiStyle.ACCENT_TEXT));
+                permBadgeView.setTextColor(col);
+                permBadgeView.setBackground(UiStyle.rounded(this, UiStyle.BG_INPUT, 99, UiStyle.STROKE_CARD, 0.8f));
             }
 
             boolean routeOn = Store.bool(c, Store.K_CHAT_ROUTE, false);

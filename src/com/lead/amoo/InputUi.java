@@ -67,6 +67,31 @@ final class InputUi {
     private static final int[] CTX_PRESETS       = {16384, 32768, 65536, 131072};
     private static final String[] CTX_LABELS   = {"16K", "32K", "64K", "128K"};
 
+    private static final String[] PERM_KEYS   = {
+            PermissionGate.MODE_ASK,
+            PermissionGate.MODE_ACCEPT_EDITS,
+            PermissionGate.MODE_AUTO_REVIEW,
+            PermissionGate.MODE_FULL_ACCESS
+    };
+    private static final String[] PERM_LABELS = {
+            "请求批准",
+            "接受编辑",
+            "替我批准",
+            "完全访问"
+    };
+    private static final String[] PERM_DESCS  = {
+            "在执行尚未获准的编辑或命令前询问",
+            "批准文件编辑，其余操作会询问",
+            "代你审核批准请求",
+            "编辑或运行命令前从不询问"
+    };
+    private static final int[] PERM_DOT_COLORS = {
+            0xFFFFB74D, // ask: amber
+            0xFF64B5F6, // accept_edits: blue
+            0xFFF3A382, // auto_review: peach accent
+            0xFFFF6B6B  // full_access: coral red
+    };
+
     private static final int COL_MAX_TEXT   = 0xFFFFD8A6;
     private static final int COL_MAX_BG     = 0x22FFFFFF;
     private static final int COL_MAX_STROKE = 0x33FFFFFF;
@@ -96,6 +121,7 @@ final class InputUi {
         try {
             Context c = baseInput.getContext();
             if (c == null || !PKG.equals(c.getPackageName())) return;
+            AskUserBridge.onInputAttached(baseInput);
             suppressOverlayFocusHighlight(baseInput);
             attachFocusSync(baseInput);
             if (!ensureInRoot(c, baseInput)) retryView(baseInput, 8);
@@ -502,7 +528,7 @@ final class InputUi {
         final View scrim;
         final LinearLayout card;
         final FrameLayout.LayoutParams cardLp;
-        int mode; // 0 = levels, 1 = chat models, 2 = custom model input
+        int mode; // 0 = levels, 1 = chat models, 2 = custom model input, 3 = permission control
         boolean triedModels;
         boolean dismissing;
         View.OnAttachStateChangeListener hostAttachListener;
@@ -659,6 +685,7 @@ final class InputUi {
             addGrabber();
             if (mode == 1) renderModels();
             else if (mode == 2) renderCustomModel();
+            else if (mode == 3) renderPermModes();
             else renderLevels();
         }
 
@@ -803,6 +830,68 @@ final class InputUi {
             LinearLayout.LayoutParams mrlp = new LinearLayout.LayoutParams(MATCH, WRAP);
             mrlp.topMargin = dp(ctx, 14);
             card.addView(modelRow, mrlp);
+
+            // Permission control row (4 modes: 请求批准 / 接受编辑 / 替我批准 / 完全访问)
+            String curPerm = PermissionGate.normalizeMode(Store.str(c, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW));
+            int permIdx = permIndexOf(curPerm);
+
+            LinearLayout permRow = new LinearLayout(ctx);
+            permRow.setOrientation(LinearLayout.HORIZONTAL);
+            permRow.setGravity(Gravity.CENTER_VERTICAL);
+            permRow.setBackground(UiStyle.rippleRounded(ctx, UiStyle.BG_CARD_ALT, 18, UiStyle.STROKE_CARD, 0.8f));
+            permRow.setPadding(dp(ctx, 16), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12));
+            permRow.setClickable(true);
+            UiStyle.applyPressScale(permRow);
+            permRow.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { mode = 3; render(); }
+            });
+
+            LinearLayout pLeft = new LinearLayout(ctx);
+            pLeft.setOrientation(LinearLayout.VERTICAL);
+            TextView pCap = new TextView(ctx);
+            pCap.setText("权限控制 · 文件与命令非Root降权");
+            pCap.setTextColor(UiStyle.TEXT_MUTED);
+            pCap.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            pLeft.addView(pCap);
+
+            SpannableStringBuilder pValText = new SpannableStringBuilder();
+            pValText.append("● ");
+            pValText.setSpan(new ForegroundColorSpan(PERM_DOT_COLORS[permIdx]), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            pValText.setSpan(new RelativeSizeSpan(0.75f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            pValText.append(PERM_LABELS[permIdx]);
+            int descStart = pValText.length();
+            pValText.append("  ").append(PERM_DESCS[permIdx]);
+            pValText.setSpan(new ForegroundColorSpan(UiStyle.TEXT_MUTED), descStart, pValText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            pValText.setSpan(new RelativeSizeSpan(0.78f), descStart, pValText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+
+            TextView pVal = new TextView(ctx);
+            pVal.setText(pValText);
+            pVal.setTextColor(UiStyle.TEXT_PRIMARY);
+            pVal.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+            pVal.setTypeface(UiStyle.medium());
+            pVal.setSingleLine(true);
+            pVal.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams pvlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            pvlp.topMargin = dp(ctx, 2);
+            pLeft.addView(pVal, pvlp);
+            permRow.addView(pLeft, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+            TextView pSw = new TextView(ctx);
+            pSw.setText("切换");
+            pSw.setTextColor(UiStyle.TEXT_SECONDARY);
+            pSw.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+            pSw.setTypeface(UiStyle.medium());
+            permRow.addView(pSw);
+
+            ImageView pChev = new ImageView(ctx);
+            pChev.setImageDrawable(UiStyle.icon(ctx, UiStyle.ICON_CHEVRON_RIGHT, UiStyle.TEXT_SECONDARY, 15));
+            LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15));
+            pclp.leftMargin = dp(ctx, 4);
+            permRow.addView(pChev, pclp);
+
+            LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            prlp.topMargin = dp(ctx, 10);
+            card.addView(permRow, prlp);
 
             // Context window & compaction strip (unified monochrome glass)
             int curCtx = intOf(c, Store.K_CTX_TOKENS, 65536);
@@ -955,6 +1044,125 @@ final class InputUi {
                 @Override public void onClick(View v) { onClick.run(); }
             });
             return tv;
+        }
+
+        private int permIndexOf(String mode) {
+            for (int i = 0; i < PERM_KEYS.length; i++) {
+                if (PERM_KEYS[i].equals(mode)) return i;
+            }
+            return 2; // auto_review
+        }
+
+        /** 权限控制子面板：四档审批策略（请求批准 / 接受编辑 / 替我批准 / 完全访问）。 */
+        private void renderPermModes() {
+            hideKeyboard();
+            final JSONObject c = CfgClient.get(ctx);
+            final String cur = PermissionGate.normalizeMode(Store.str(c, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW));
+
+            LinearLayout topBar = new LinearLayout(ctx);
+            topBar.setOrientation(LinearLayout.HORIZONTAL);
+            topBar.setGravity(Gravity.CENTER_VERTICAL);
+            topBar.addView(buildBackButton(new Runnable() {
+                @Override public void run() { mode = 0; render(); }
+            }));
+
+            TextView title = new TextView(ctx);
+            title.setText("权限控制");
+            title.setTextColor(UiStyle.TEXT_PRIMARY);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f);
+            title.setTypeface(UiStyle.medium());
+            title.setGravity(Gravity.CENTER);
+            topBar.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+            View spacer = new View(ctx);
+            topBar.addView(spacer, new LinearLayout.LayoutParams(dp(ctx, 56), dp(ctx, 1)));
+
+            LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            tblp.bottomMargin = dp(ctx, 8);
+            card.addView(topBar, tblp);
+
+            TextView hint = new TextView(ctx);
+            hint.setText("文件工具与命令已降级为非 Root 沙箱执行（禁止 su 提权与系统分区修改）；以下策略同时作用于官方 auto 与自定义模型。");
+            hint.setTextColor(UiStyle.TEXT_MUTED);
+            hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            hlp.bottomMargin = dp(ctx, 12);
+            card.addView(hint, hlp);
+
+            LinearLayout list = new LinearLayout(ctx);
+            list.setOrientation(LinearLayout.VERTICAL);
+            list.setBackground(UiStyle.rounded(ctx, UiStyle.BG_CARD_ALT, 18, UiStyle.STROKE_CARD, 1f));
+            UiStyle.clipRounded(list, UiStyle.dpf(ctx, 18));
+
+            for (int i = 0; i < PERM_KEYS.length; i++) {
+                final int idx = i;
+                final boolean selected = PERM_KEYS[i].equals(cur);
+                if (i > 0) {
+                    View div = new View(ctx);
+                    div.setBackgroundColor(UiStyle.DIVIDER);
+                    LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(ctx, 0.8f)));
+                    dlp.leftMargin = dp(ctx, 16);
+                    list.addView(div, dlp);
+                }
+
+                LinearLayout row = new LinearLayout(ctx);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(ctx, 16), dp(ctx, 13), dp(ctx, 16), dp(ctx, 13));
+                row.setBackground(UiStyle.rippleRounded(ctx,
+                        selected ? 0x1CFFFFFF : 0x00000000, 0, 0, 0,
+                        UiStyle.RIPPLE_LIGHT));
+                row.setClickable(true);
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                        CfgClient.set(ctx, Store.K_PERM_MODE, PERM_KEYS[idx]);
+                        HookBridge.invalidate();
+                        updateAll(ctx);
+                        Toast.makeText(ctx, "权限模式：" + PERM_LABELS[idx], Toast.LENGTH_SHORT).show();
+                        mode = 0;
+                        render();
+                    }
+                });
+
+                LinearLayout left = new LinearLayout(ctx);
+                left.setOrientation(LinearLayout.VERTICAL);
+
+                SpannableStringBuilder tsb = new SpannableStringBuilder();
+                tsb.append("● ");
+                tsb.setSpan(new ForegroundColorSpan(PERM_DOT_COLORS[i]), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                tsb.setSpan(new RelativeSizeSpan(0.75f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                tsb.append(PERM_LABELS[i]);
+
+                TextView tvTitle = new TextView(ctx);
+                tvTitle.setText(tsb);
+                tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+                tvTitle.setTextColor(selected ? 0xFFFFFFFF : UiStyle.TEXT_PRIMARY);
+                tvTitle.setTypeface(selected ? Typeface.DEFAULT_BOLD : UiStyle.medium());
+                left.addView(tvTitle);
+
+                TextView tvDesc = new TextView(ctx);
+                tvDesc.setText(PERM_DESCS[i]);
+                tvDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                tvDesc.setTextColor(UiStyle.TEXT_SECONDARY);
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                dLp.topMargin = dp(ctx, 3);
+                left.addView(tvDesc, dLp);
+
+                row.addView(left, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+                if (selected) {
+                    ImageView chk = new ImageView(ctx);
+                    chk.setImageDrawable(UiStyle.icon(ctx, UiStyle.ICON_CHECK, UiStyle.TEXT_PRIMARY, 17));
+                    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(ctx, 17), dp(ctx, 17));
+                    clp.leftMargin = dp(ctx, 10);
+                    row.addView(chk, clp);
+                }
+
+                list.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+            }
+
+            card.addView(list, new LinearLayout.LayoutParams(MATCH, WRAP));
         }
 
         private void renderModels() {

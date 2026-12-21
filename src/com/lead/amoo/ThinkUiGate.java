@@ -339,9 +339,14 @@ final class ThinkUiGate {
                                 @Override public void run() {
                                     try {
                                         if (fIsExpand.getBoolean(self)) return;
+                                        ViewGroup.LayoutParams lp = card.getLayoutParams();
+                                        boolean needFix = card.getVisibility() != View.GONE
+                                                || (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT)
+                                                || card.getAlpha() != 1f
+                                                || (icon != null && icon.getRotation() != 0f);
+                                        if (!needFix) return;
                                         card.animate().cancel();
                                         card.setVisibility(View.GONE);
-                                        ViewGroup.LayoutParams lp = card.getLayoutParams();
                                         if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
                                             lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
                                             card.setLayoutParams(lp);

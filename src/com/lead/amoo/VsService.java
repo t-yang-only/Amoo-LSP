@@ -70,18 +70,24 @@ public class VsService extends Service {
         return START_STICKY;
     }
 
-    /** 没有任务在任何虚拟屏上跑就不显示小窗；亮屏且有任务（或手动强制）才显示。 */
+    /** 有虚屏任务、真屏接管、人工等待提醒或手动强制时保持悬浮窗显示；否则自动隐藏。 */
     private void startFloatWatchdog() {
         Thread t = new Thread(new Runnable() { @Override public void run() {
             while (true) {
                 try {
                     Thread.sleep(5000);
-                    boolean has = VsScreen.slotCount() > 0 && !VsScreen.tasksOnAllVirtuals().isEmpty();
+                    boolean has = FloatWin.hasAttention()
+                            || (VsScreen.slotCount() > 0 && (!VsScreen.tasksOnAllVirtuals().isEmpty() || VsScreen.hasAnyRealTakeover()));
                     if (has || FloatWin.isForced()) {
-                        if (VsUi.screenAwake() || FloatWin.isForced()) {
+                        boolean awake = FloatWin.isForced() || FloatWin.hasAttention() || VsUi.screenAwake();
+                        // Re-verify live state after su/screenAwake call so a concurrent vs_close can never be raced!
+                        boolean stillHas = FloatWin.isForced() || FloatWin.hasAttention() || VsScreen.slotCount() > 0;
+                        if (awake && stillHas) {
                             FloatWin.show(getApplicationContext());
+                        } else if (!stillHas && FloatWin.isShown()) {
+                            FloatWin.hide();
                         }
-                    } else {
+                    } else if (FloatWin.isShown()) {
                         FloatWin.hide();
                     }
                 } catch (Throwable ignore) { }

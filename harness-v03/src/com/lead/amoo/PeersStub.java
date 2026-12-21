@@ -14,13 +14,45 @@ final class Hook {
     static void event(String m) { }
 }
 
+final class PermissionDialog {
+    static int stubDecision = 0;
+    static int promptUserOverlay(Context ctx, String mode, String toolName, String argsJson, PermissionGate.PolicyResult pr) {
+        return stubDecision;
+    }
+}
+
+final class FloatWin {
+    static boolean hasAttention() { return false; }
+    static void setAttention(Context c, String kind, String title, String msg, boolean canPull, Runnable onDone, Runnable onCancel) { }
+    static void clearAttention() { }
+}
+
+final class AskUserOverlay {
+    static final class Handle { void dismiss() { } }
+    static Handle show(Context c, AskUserGate.PendingAsk pa) { return new Handle(); }
+}
+
+final class VsServer {
+    static int portNo() { return 0; }
+    static String tokenValue() { return ""; }
+}
+
 final class VsScreen {
     static final class Slot {
         int slot = 1;
+        int displayId = 11;
+        boolean pulled = false;
         String lastPkg = "com.example.app";
-        int activeDisplay() { return 11; }
+        int activeDisplay() { return pulled ? 0 : displayId; }
     }
     static Slot getSlot(int slot) { return new Slot(); }
+    static Slot getSlotByDisplayId(int did) { return new Slot(); }
+    static void ensureOnVirtual(int slot) { }
+    static boolean ensureSlotDisplaySynced(int slot) { return false; }
+    static String attachRealScreen(Context ctx, int slot, String app) { return "{\"ok\":true,\"mode\":\"real_screen\"}"; }
+    static boolean shouldMigrateRealSlotToVirtual(boolean isPulled, boolean isRealTakeover, String targetPkg, String topDisplay0Pkg, long elapsedMs) {
+        return RealScreenPolicy.shouldMigrateToVirtual(isPulled, isRealTakeover, targetPkg, topDisplay0Pkg, elapsedMs);
+    }
     static String esc(String s) {
         if (s == null) return "";
         return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
@@ -30,19 +62,16 @@ final class VsScreen {
     static int screenW(int slot) { return 1200; }
     static int screenH(int slot) { return 2670; }
     static int activeDisplay(int slot) { return 11; }
+    static int displayId(int slot) { return 11; }
+    static int activeSlotId() { return 1; }
     static String inputSlot(int slot, String... args) { return "{\"ok\":true}"; }
+    static String launch(Context ctx, int slot, String pkg) { return "{\"ok\":true}"; }
+    static String createSlot(Context ctx, int slot, boolean forceNew, int w, int h, int d) { return "{\"ok\":true,\"displayId\":11}"; }
+    static String moveTask(int fromDid, int toDid) { return "{\"ok\":true}"; }
     static String type(Context ctx, int slot, String text) { return "{\"ok\":true}"; }
+    static String type(Context ctx, int slot, String text, boolean clearFirst) { return "{\"ok\":true}"; }
     static String see(Context ctx, int slot) { return "{\"ok\":true,\"path\":\"\"}"; }
     static String closeSlot(int slot, boolean all) { return "{\"ok\":true}"; }
+    static String closeSlot(Context ctx, int slot, boolean all, Boolean killApp) { return "{\"ok\":true,\"killApp\":" + (killApp != null && killApp.booleanValue()) + "}"; }
     static void settleRefresh(int slot) { }
-}
-
-final class VsUi {
-    static String dump(int displayId) { return "{\"ok\":true,\"nodes\":[]}"; }
-}
-
-final class VsCmd {
-    static String openByLabelOnSlot(Context ctx, int slot, String app) { return "{\"ok\":true}"; }
-    static String tapOnSlot(Context ctx, int slot, String text) { return "{\"ok\":true}"; }
-    static String runOnSlot(Context ctx, int slot, String cmd) { return "{\"ok\":true}"; }
 }

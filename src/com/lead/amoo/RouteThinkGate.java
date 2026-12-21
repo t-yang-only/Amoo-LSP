@@ -2,7 +2,9 @@ package com.lead.amoo;
 
 import org.json.JSONObject;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.List;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -72,6 +74,68 @@ final class RouteThinkGate {
         }
     }
 
+    private static volatile Method sReqGetContent;
+
+    /** 从 RequestParameter(com.stepos.agentframework.chatcore.agents.z) 中提取用户纯文本，用于命令直通判定。 */
+    static String extractRequestText(Object reqParam) {
+        if (reqParam == null) return "";
+        try {
+            Method m = sReqGetContent;
+            if (m == null) {
+                m = reqParam.getClass().getDeclaredMethod("d");
+                m.setAccessible(true);
+                sReqGetContent = m;
+            }
+            Object raw = m.invoke(reqParam);
+            if (!(raw instanceof List)) return "";
+            List<?> list = (List<?>) raw;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < list.size(); i++) {
+                Object item = list.get(i);
+                if (item == null) continue;
+                String part = null;
+                if (item instanceof String) {
+                    part = (String) item;
+                } else {
+                    Class<?> ic = item.getClass();
+                    for (String fn : new String[]{"text", "content", "value"}) {
+                        try {
+                            Field f = ic.getDeclaredField(fn);
+                            f.setAccessible(true);
+                            Object v = f.get(item);
+                            if (v instanceof String && !((String) v).isEmpty()) {
+                                part = (String) v;
+                                break;
+                            }
+                        } catch (Throwable ignore) { }
+                    }
+                    if (part == null) {
+                        for (String mn : new String[]{"getText", "getContent", "a", "b"}) {
+                            try {
+                                Method gm = ic.getDeclaredMethod(mn);
+                                if (gm.getReturnType() == String.class) {
+                                    gm.setAccessible(true);
+                                    Object v = gm.invoke(item);
+                                    if (v instanceof String && !((String) v).isEmpty()) {
+                                        part = (String) v;
+                                        break;
+                                    }
+                                }
+                            } catch (Throwable ignore) { }
+                        }
+                    }
+                }
+                if (part != null && !part.trim().isEmpty()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(part.trim());
+                }
+            }
+            return sb.toString().trim();
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
     private static void hookDynamicRoute(final ClassLoader cl, final String clientClsName) {
         try {
             Class<?> c = Class.forName(clientClsName, false, cl);
@@ -86,7 +150,9 @@ final class RouteThinkGate {
                         JSONObject cfg = Hook.cfg();
                         boolean route = Store.bool(cfg, Store.K_CHAT_ROUTE, false);
                         String model = Store.str(cfg, Store.K_MODEL, "").trim();
-                        if (!route || model.isEmpty()) {
+                        String userText = (p.args != null && p.args.length > 0) ? extractRequestText(p.args[0]) : "";
+                        boolean directCmd = route && ChatRelay.isDirectCommand(userText);
+                        if (!route || (model.isEmpty() && !directCmd)) {
                             XposedBridge.log("AmooLsp: route official auto (" + c.getSimpleName()
                                     + ") think=" + Store.str(cfg, Store.K_THINK, "follow"));
                             return;
@@ -94,7 +160,7 @@ final class RouteThinkGate {
                         Object tp = getThirdPartClient(cl);
                         Object ret = sThirdPartA0.invoke(tp, p.args[0], p.args[1]);
                         p.setResult(ret);
-                        XposedBridge.log("AmooLsp: route custom model=" + model
+                        XposedBridge.log("AmooLsp: route " + (directCmd ? "direct-cmd" : ("custom model=" + model))
                                 + " think=" + Store.str(cfg, Store.K_THINK, "follow")
                                 + " via ThirdPartClient");
                     } catch (Throwable t) {

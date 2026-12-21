@@ -5,16 +5,20 @@ import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import android.util.Log;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Locale;
 
 /**
- * 口令路由：虚拟屏多槽位操作、知识库自由读写快捷口令、root 检查与淘宝快捷动作。
+ * 口令与双模态点击路由：
+ * - 视觉坐标 (fx/fy 或 x/y) + 无障碍控件树 (text/desc) 双信号融合点击；
+ * - 虚拟屏多槽位操作、知识库自由读写快捷口令、root 检查与常用快捷动作。
  */
 final class VsCmd {
     private static final String TAG = "AmooVsCmd";
-    private static final Map<String, Long> sSeen = new ConcurrentHashMap<String, Long>();
+    private static final double DUAL_SNAP_MAX_DIST = 0.20;
 
     private VsCmd() { }
 
@@ -23,7 +27,7 @@ final class VsCmd {
     static String runOnSlot(Context ctx, int slot, String raw) {
         try {
             if (raw == null) return "{\"ok\":false,\"error\":\"empty\"}";
-            String rawLow = raw.toLowerCase();
+            String rawLow = raw.toLowerCase(Locale.US);
             if (raw.contains("检查root") || raw.contains("查root") || rawLow.contains("checkroot") || raw.contains("有没有root"))
                 return rootCheck();
             if (raw.contains("列出应用") || raw.contains("已安装应用") || rawLow.equals("apps") || rawLow.equals("list_apps"))
@@ -36,12 +40,14 @@ final class VsCmd {
                 return VsScreen.moveTask(0, VsScreen.displayId(slot));
             if (raw.contains("拉真屏") || raw.contains("到真屏"))
                 return VsScreen.moveTask(VsScreen.displayId(slot), 0);
+            if (raw.contains("接管真屏") || raw.contains("真屏填表") || rawLow.equals("attach_real"))
+                return VsScreen.attachRealScreen(ctx, slot, "");
 
             String s = raw.replace("虚拟屏", " ").replace("vs ", " ").replace("vs:", " ")
                     .replace("一下", " ").replace("点击", "点").trim();
             s = s.replaceFirst("^(在|用|请|帮我|把|给我|我|来)+", "").trim();
             if (s.startsWith("开 ")) s = s.replace("开 ", "打开 ");
-            String low = s.toLowerCase();
+            String low = s.toLowerCase(Locale.US);
             if (low.startsWith("open ")) s = "打开" + s.substring(5);
             else if (low.startsWith("tap ") || low.startsWith("click ")) s = "点" + s.substring(low.indexOf(' ') + 1);
             else if (low.startsWith("type ")) s = "输入" + s.substring(5);
@@ -69,12 +75,170 @@ final class VsCmd {
         }
     }
 
+    /**
+     * 智能坐标归一化：
+     * - [0, 1] -> 比例坐标 * dim
+     * - (1, 100] -> 自动按百分比 (v / 100) * dim 换算（避免把 50 当成 1.0 点右下角！）
+     * - > 100 -> 视为误传的像素坐标，截断到 [0, dim-1]
+     */
+    static int normalizeCoordToPx(double v, int dim, String[] warnOut) {
+        if (dim <= 0) return 0;
+        if (Double.isNaN(v) || Double.isInfinite(v)) return dim / 2;
+        if (v < 0.0) return 0;
+        if (v <= 1.0) return Math.max(0, Math.min(dim - 1, (int) Math.round(v * dim)));
+        if (v <= 100.0) {
+            if (warnOut != null && warnOut.length > 0) warnOut[0] = "percent_converted";
+            return Math.max(0, Math.min(dim - 1, (int) Math.round((v / 100.0) * dim)));
+        }
+        if (warnOut != null && warnOut.length > 0) warnOut[0] = "pixel_interpreted";
+        return Math.max(0, Math.min(dim - 1, (int) Math.round(v)));
+    }
+
+    /**
+     * 视觉 + 控件双信号融合点击：
+     * 1. 同时给 text/desc 与视觉坐标 (fx/fy 或 x/y)：用视觉坐标对候选控件消歧；
+     *    若命中节点在 0.20 归一化距离内（或坐标落在控件框内），精准吸附到控件中心（dual_snap）；
+     *    若控件树无命中或仅远处有同名标题，则信任视觉坐标直接点击（vision_override），绝不误点错位节点！
+     * 2. 仅给 text/desc：走 VsUi.findBest 打分匹配（过滤 0x0/离屏节点），命中即点，并按需兜底 a11y_click；
+     * 3. 仅给坐标：智能归一化点击（input -d + 失败时自动回退 vsui inject_touch），同时回报落点下方控件信息。
+     */
+    static String dualTap(Context ctx, int slot, String text, String desc,
+                          boolean hasFx, double rawFx, double rawFy,
+                          boolean hasXy, int rawX, int rawY) {
+        try {
+            boolean migratedNow = VsScreen.ensureSlotDisplaySynced(slot);
+            if (migratedNow) {
+                try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
+            }
+            int did = VsScreen.activeDisplay(slot);
+            if (did < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先打开应用或调用 vs_attach_real\"}";
+            int w = VsScreen.screenW(slot), h = VsScreen.screenH(slot);
+            if (w <= 0) w = 1200;
+            if (h <= 0) h = 2670;
+
+            String t = text == null ? "" : text.trim();
+            String d = desc == null ? "" : desc.trim();
+            boolean hasText = !t.isEmpty() || !d.isEmpty();
+            boolean hasCoord = hasFx || hasXy;
+            if (!hasText && !hasCoord) {
+                return "{\"ok\":false,\"error\":\"vs_tap 需要 text/desc 或 fx/fy 或 x/y\"}";
+            }
+
+            String[] coordWarn = new String[1];
+            int vx = -1, vy = -1;
+            double vfx = -1.0, vfy = -1.0;
+            if (hasFx) {
+                vx = normalizeCoordToPx(rawFx, w, coordWarn);
+                vy = normalizeCoordToPx(rawFy, h, coordWarn);
+                vfx = vx / (double) w;
+                vfy = vy / (double) h;
+            } else if (hasXy) {
+                vx = Math.max(0, Math.min(w - 1, rawX));
+                vy = Math.max(0, Math.min(h - 1, rawY));
+                vfx = vx / (double) w;
+                vfy = vy / (double) h;
+            }
+
+            int tapX, tapY;
+            String method;
+            VsUi.NodeHit matched = null;
+            String note = null;
+
+            if (hasText && hasCoord) {
+                VsUi.NodeHit hit = VsUi.findBest(did, t, d, vfx, vfy, w, h);
+                boolean near = hit != null && (
+                        (vx >= hit.l - 24 && vx <= hit.r + 24 && vy >= hit.t - 24 && vy <= hit.b + 24)
+                                || (hit.dist >= 0.0 && hit.dist <= DUAL_SNAP_MAX_DIST));
+                if (near) {
+                    tapX = hit.cx;
+                    tapY = hit.cy;
+                    matched = hit;
+                    method = "dual_snap";
+                } else {
+                    tapX = vx;
+                    tapY = vy;
+                    method = "vision_override";
+                    if (hit != null) {
+                        note = String.format(Locale.US, "控件「%s」位于(%.2f,%.2f)距视觉点%.2f过远，已按视觉坐标点击",
+                                !hit.text.isEmpty() ? hit.text : hit.desc,
+                                hit.cx / (double) w, hit.cy / (double) h, hit.dist);
+                    } else {
+                        note = "控件树未找到该文字，已按视觉坐标直接点击";
+                    }
+                }
+            } else if (hasText) {
+                VsUi.NodeHit hit = VsUi.findBest(did, t, d, -1.0, -1.0, w, h);
+                if (hit == null) {
+                    return "{\"ok\":false,\"error\":\"控件树未找到: " + VsScreen.esc(!t.isEmpty() ? t : d)
+                            + "（若为 WebView/图片按钮，请先调 vs_see 看标尺并传 fx/fy）\"}";
+                }
+                tapX = hit.cx;
+                tapY = hit.cy;
+                matched = hit;
+                method = "node";
+            } else {
+                tapX = vx;
+                tapY = vy;
+                method = hasFx ? "vision_fx" : "pixel_xy";
+                matched = VsUi.nodeAtPoint(did, tapX, tapY, w, h);
+            }
+
+            String tapRes = VsScreen.inputSlot(slot, "tap", String.valueOf(tapX), String.valueOf(tapY));
+            boolean ok = tapRes.contains("\"ok\":true");
+            String transport = "input_tap";
+            if (!ok) {
+                // Fallback 1: UiAutomation.injectInputEvent on displayId
+                String inj = VsUi.injectClick(did, tapX, tapY);
+                if (inj.contains("\"ok\":true")) {
+                    ok = true;
+                    transport = "inject_touch";
+                } else if (matched != null) {
+                    // Fallback 2: AccessibilityNodeInfo.ACTION_CLICK
+                    String a11y = VsUi.a11yClick(did, tapX, tapY, !t.isEmpty() ? t : d);
+                    if (a11y.contains("\"ok\":true")) {
+                        ok = true;
+                        transport = "a11y_click";
+                    }
+                }
+            }
+
+            JSONObject out = new JSONObject();
+            out.put("ok", ok);
+            out.put("slot", slot > 0 ? slot : VsScreen.activeSlotId());
+            out.put("displayId", did);
+            if (migratedNow) out.put("migratedToVirtual", true);
+            out.put("method", method);
+            out.put("transport", transport);
+            out.put("x", tapX);
+            out.put("y", tapY);
+            out.put("fx", Math.round((tapX / (double) w) * 1000.0) / 1000.0);
+            out.put("fy", Math.round((tapY / (double) h) * 1000.0) / 1000.0);
+            if (coordWarn[0] != null) out.put("coord_note", coordWarn[0]);
+            if (note != null) out.put("note", note);
+            if (matched != null) {
+                JSONObject mj = new JSONObject();
+                if (!matched.text.isEmpty()) mj.put("text", matched.text);
+                if (!matched.desc.isEmpty()) mj.put("desc", matched.desc);
+                mj.put("clickable", matched.clickable);
+                JSONArray ba = new JSONArray();
+                ba.put(matched.l); ba.put(matched.t); ba.put(matched.r); ba.put(matched.b);
+                mj.put("bounds", ba);
+                out.put("matched_node", mj);
+            }
+            if (!ok) out.put("raw_error", tapRes);
+            Log.i(TAG, "dualTap(slot=" + slot + ") method=" + method + " via=" + transport + " at " + tapX + "," + tapY + " ok=" + ok);
+            return out.toString();
+        } catch (Throwable ex) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(ex)) + "\"}";
+        }
+    }
+
     /** 列出手机桌面可启动的应用名称与包名，方便精确调用 vs_open。 */
     static String listApps(Context ctx) {
         try {
             List<ResolveInfo> ris = ctx.getPackageManager().queryIntentActivities(
                     new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
-            org.json.JSONArray arr = new org.json.JSONArray();
+            JSONArray arr = new JSONArray();
             if (ris != null) {
                 for (ResolveInfo ri : ris) {
                     if (ri.activityInfo == null) continue;
@@ -83,7 +247,7 @@ final class VsCmd {
                     arr.put(lab + " (" + ri.activityInfo.packageName + ")");
                 }
             }
-            org.json.JSONObject o = new org.json.JSONObject();
+            JSONObject o = new JSONObject();
             o.put("ok", true);
             o.put("count", arr.length());
             o.put("apps", arr);
@@ -96,14 +260,10 @@ final class VsCmd {
     /** 走 su 验证 root（KernelSU 界面读不到时用这个为准）。 */
     static String rootCheck() {
         try {
-            Process p = new ProcessBuilder("su", "-c", "id").redirectErrorStream(true).start();
-            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
-            StringBuilder sb = new StringBuilder(); String l;
-            while ((l = r.readLine()) != null) sb.append(l).append(' ');
-            r.close(); p.waitFor();
-            String out = sb.toString().trim();
-            boolean ok = out.contains("uid=0");
-            org.json.JSONObject o = new org.json.JSONObject();
+            SuExec.Result r = SuExec.run("id", 5000L);
+            String out = r.output == null ? "" : r.output.trim();
+            boolean ok = !r.timedOut && out.contains("uid=0");
+            JSONObject o = new JSONObject();
             o.put("ok", true); o.put("root", ok); o.put("id", out);
             return o.toString();
         } catch (Throwable t) {
@@ -126,7 +286,7 @@ final class VsCmd {
             else if (key.contains("事实")) rel = "memory/facts.md";
             else if (key.contains("流程")) rel = "tasks/workflows.md";
             else if (key.contains("推送")) rel = "tasks/push_rules.md";
-            else if (key.toUpperCase().contains("README") || key.contains("说明")) rel = "README.md";
+            else if (key.toUpperCase(Locale.US).contains("README") || key.contains("说明")) rel = "README.md";
             else if (key.contains("模板")) rel = "templates/app.md";
             else if (key.contains(".") || key.contains("/")) rel = key;
             else {
@@ -143,12 +303,12 @@ final class VsCmd {
     private static String readOrders(int slot) {
         try {
             int did = VsScreen.activeDisplay(slot);
-            org.json.JSONObject j = new org.json.JSONObject(VsUi.dump(did));
-            org.json.JSONArray a = j.optJSONArray("nodes");
+            JSONObject j = new JSONObject(VsUi.dump(did));
+            JSONArray a = j.optJSONArray("nodes");
             if (a == null) return "{\"ok\":false,\"error\":\"no nodes\"}";
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < a.length(); i++) {
-                org.json.JSONObject n = a.getJSONObject(i);
+                JSONObject n = a.getJSONObject(i);
                 String t = n.optString("text", "").trim();
                 String d = n.optString("desc", "").trim();
                 String v = !t.isEmpty() ? t : d;
@@ -160,7 +320,7 @@ final class VsCmd {
                 }
                 String shop = "";
                 for (int k = i - 1; k >= 0 && k > i - 40; k--) {
-                    org.json.JSONObject m = a.getJSONObject(k);
+                    JSONObject m = a.getJSONObject(k);
                     String mtext = m.optString("text", "").trim();
                     String mdesc = m.optString("desc", "").trim();
                     String mv = !mtext.isEmpty() ? mtext : mdesc;
@@ -168,13 +328,13 @@ final class VsCmd {
                             || mv.equals("交易关闭") || mv.startsWith("待");
                     if (!st) continue;
                     if (k >= 2) {
-                        org.json.JSONObject q = a.getJSONObject(k - 2);
+                        JSONObject q = a.getJSONObject(k - 2);
                         String qv = q.optString("text", "").trim();
                         if (qv.isEmpty()) qv = q.optString("desc", "").trim();
                         if (!qv.isEmpty() && !qv.equals("门店") && !qv.equals("接受预订")) shop = qv;
                     }
                     if (shop.isEmpty() && k >= 1) {
-                        org.json.JSONObject q = a.getJSONObject(k - 1);
+                        JSONObject q = a.getJSONObject(k - 1);
                         String qv = q.optString("text", "").trim();
                         if (qv.isEmpty()) qv = q.optString("desc", "").trim();
                         shop = qv;
@@ -214,17 +374,7 @@ final class VsCmd {
     static String tap(Context ctx, String target) { return tapOnSlot(ctx, 0, target); }
 
     static String tapOnSlot(Context ctx, int slot, String target) {
-        try {
-            int did = VsScreen.activeDisplay(slot);
-            int[] b = VsUi.find(did, target, target);
-            if (b == null) return "{\"ok\":false,\"error\":\"找不到控件: " + VsScreen.esc(target) + "\"}";
-            int cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
-            String r = VsScreen.inputSlot(slot, "tap", String.valueOf(cx), String.valueOf(cy));
-            Log.i(TAG, "tap(slot=" + slot + ") " + target + " at " + cx + "," + cy + " => " + r);
-            return r;
-        } catch (Throwable t) {
-            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
-        }
+        return dualTap(ctx, slot, target, target, false, -1, -1, false, -1, -1);
     }
 
     static String openByLabel(Context ctx, String label) { return openByLabelOnSlot(ctx, 0, label); }
@@ -234,11 +384,10 @@ final class VsCmd {
             if (label == null || label.isEmpty()) return "{\"ok\":false,\"error\":\"缺少应用名\"}";
             String clean = label.trim();
             String pkg = null;
-            // Direct package name check first
             if (clean.indexOf('.') > 0 && ctx.getPackageManager().getLaunchIntentForPackage(clean) != null) {
                 pkg = clean;
             }
-            String want = clean.toLowerCase();
+            String want = clean.toLowerCase(Locale.US);
             if (pkg == null) {
                 List<ResolveInfo> ris = ctx.getPackageManager().queryIntentActivities(
                         new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
@@ -249,7 +398,7 @@ final class VsCmd {
                             if (ri.activityInfo == null) continue;
                             CharSequence n = ri.loadLabel(ctx.getPackageManager());
                             String lab = n == null ? "" : n.toString();
-                            String pn = ri.activityInfo.packageName.toLowerCase();
+                            String pn = ri.activityInfo.packageName.toLowerCase(Locale.US);
                             boolean hit;
                             if (pass == 0) hit = lab.equals(clean);
                             else if (pass == 1) hit = lab.contains(clean);
@@ -262,7 +411,7 @@ final class VsCmd {
             if (pkg == null) return "{\"ok\":false,\"error\":\"app not found: " + VsScreen.esc(label) + "\"}";
             String c = VsScreen.createSlot(ctx, slot, false, 0, 0, 0);
             int effSlot = slot;
-            try { effSlot = new org.json.JSONObject(c).optInt("slot", slot); } catch (Throwable ignore) { }
+            try { effSlot = new JSONObject(c).optInt("slot", slot); } catch (Throwable ignore) { }
             String l = VsScreen.launch(ctx, effSlot, pkg);
             Log.i(TAG, "open(slot=" + effSlot + ") " + pkg + " => " + c + " | " + l);
             return "{\"ok\":true,\"slot\":" + effSlot + ",\"package\":\"" + VsScreen.esc(pkg)

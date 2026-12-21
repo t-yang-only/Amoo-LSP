@@ -19,7 +19,12 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $srcDir = Join-Path $work "src"
 Copy-Item -Path (Join-Path $root "src") -Destination $srcDir -Recurse -Force
 
-$realFiles = @("Store.java", "RouteThinkGate.java", "ModelApi.java", "KbStore.java", "ChatRelay.java")
+$realFiles = @(
+    "Store.java", "RouteThinkGate.java", "ModelApi.java", "KbStore.java",
+    "SuExec.java", "FsTools.java", "PermissionGate.java",
+    "RealScreenPolicy.java", "UserWaitGate.java", "AskUserGate.java",
+    "VsUi.java", "VsCmd.java", "AbilityGate.java", "ChatRelay.java"
+)
 foreach ($rf in $realFiles) {
     $srcPath = Join-Path $mod ("src\com\lead\amoo\" + $rf)
     if (-not (Test-Path $srcPath)) { Write-Output ("SOURCE_MISSING " + $srcPath); exit 2 }

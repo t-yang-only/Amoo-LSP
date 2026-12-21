@@ -1,45 +1,63 @@
 package com.lead.vsui;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Instrumentation;
-import android.util.Log;
 import android.app.UiAutomation;
 import android.graphics.Rect;
 import android.os.Bundle;
+import android.os.SystemClock;
+import android.util.Log;
 import android.util.SparseArray;
+import android.view.InputDevice;
+import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
-import android.accessibilityservice.AccessibilityServiceInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URL;
+import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
- * Root/instrumentation 控件树读取器（不依赖用户开启无障碍）。
- * 用法：
- *   am instrument -w -e display 12 -e out <path> com.lead.vsui/.VsUiInstr   // 一次性 dump
- *   am instrument -w -e watch 1 com.lead.vsui/.VsUiInstr                     // 轮询主屏聊天文本 -> 9100/vs/cmd
+ * Root/instrumentation 控件树读取与可靠点击服务（监听 127.0.0.1:9300）。
+ * 改进点：
+ * 1. UiAutomation.setServiceInfo 只在初始化时配置一次，避免每次 /dump 重置 AMS 窗口缓存；
+ * 2. 全程 mUaLock 互斥 + 固定线程池 + Socket SO_TIMEOUT，杜绝并发竞态与线程泄漏；
+ * 3. 过滤不可见/零尺寸/越界节点，保留无文字但可点击/可编辑控件（带 id/cls），附带 visible/enabled/editable/selected/checked/parentClickable；
+ * 4. 新增 /a11y_click 与 /click 端点，为 WebView / 独立虚拟屏提供控件树 ACTION_CLICK 与 UiAutomation.injectInputEvent 双重兜底。
  */
 public class VsUiInstr extends Instrumentation {
     private static final String TAG = "VsUiInstr";
+    private static final int MAX_WALK_DEPTH = 42;
+    private static final int MAX_NODES = 600;
+
     private Bundle mArgs;
     private int mAll = -1, mWins = -1;
     private String mErr;
+    private final Object mUaLock = new Object();
+    private volatile boolean mServiceConfigured = false;
+    private static volatile Method sSetDisplayIdMethod;
 
     @Override public void onCreate(Bundle arguments) {
         mArgs = arguments;
@@ -90,96 +108,309 @@ public class VsUiInstr extends Instrumentation {
         fos.close();
     }
 
-    private JSONArray collect(int display) {
-        JSONArray out = new JSONArray();
-        try {
-            UiAutomation ua = getUiAutomation();
+    private UiAutomation ensureUiAutomation() {
+        UiAutomation ua = getUiAutomation();
+        if (ua != null && !mServiceConfigured) {
             try {
-                AccessibilityServiceInfo info = new AccessibilityServiceInfo();
+                AccessibilityServiceInfo info = ua.getServiceInfo();
+                if (info == null) info = new AccessibilityServiceInfo();
                 info.eventTypes = AccessibilityEvent.TYPES_ALL_MASK;
                 info.feedbackType = AccessibilityServiceInfo.FEEDBACK_ALL_MASK;
-                info.flags = AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS;
+                info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                        | AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+                        | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
                 ua.setServiceInfo(info);
-            } catch (Throwable ignore) { }
-            SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-            mAll = all == null ? -2 : all.size();
-            List<AccessibilityWindowInfo> wins = null;
-            if (display >= 0) {
-                if (all != null) wins = all.get(display);
-            } else {
-                wins = ua.getWindows();
+                mServiceConfigured = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "setServiceInfo err: " + t);
             }
-            mWins = wins == null ? -2 : wins.size();
-            if (wins == null) return out;
-            for (AccessibilityWindowInfo w : wins) {
-                if (w == null) continue;
-                AccessibilityNodeInfo root = w.getRoot();
-                if (root == null) continue;
-                walk(root, out);
-                root.recycle();
+        }
+        return ua;
+    }
+
+    private List<AccessibilityWindowInfo> windowsForDisplay(UiAutomation ua, int display) {
+        SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+        mAll = all == null ? -2 : all.size();
+        List<AccessibilityWindowInfo> wins = null;
+        if (display >= 0) {
+            if (all != null) wins = all.get(display);
+        } else {
+            wins = ua.getWindows();
+        }
+        mWins = wins == null ? -2 : wins.size();
+        return wins;
+    }
+
+    private JSONArray collect(int display) {
+        JSONArray out = new JSONArray();
+        synchronized (mUaLock) {
+            try {
+                UiAutomation ua = ensureUiAutomation();
+                if (ua == null) return out;
+                List<AccessibilityWindowInfo> wins = windowsForDisplay(ua, display);
+                if (wins == null) return out;
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    try {
+                        walk(root, out, 0, false);
+                    } finally {
+                        try { root.recycle(); } catch (Throwable ignore) { }
+                    }
+                    if (out.length() >= MAX_NODES) break;
+                }
+            } catch (Throwable t) {
+                mErr = String.valueOf(t);
+                Log.w(TAG, "collect(" + display + ") err: " + t);
             }
-        } catch (Throwable t) { mErr = String.valueOf(t); }
+        }
         return out;
     }
 
-    /** 只取当前聚焦窗口（聊天页），避免把其它窗口的“关闭/开启/关于”误当口令。 */
     private JSONArray collectFocused(int display) {
         JSONArray out = new JSONArray();
-        try {
-            UiAutomation ua = getUiAutomation();
-            SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
-            if (all == null) return out;
-            List<AccessibilityWindowInfo> wins = all.get(display);
-            if (wins == null) return out;
-            for (AccessibilityWindowInfo w : wins) {
-                if (w == null || !w.isFocused()) continue;
-                AccessibilityNodeInfo root = w.getRoot();
-                if (root == null) continue;
-                CharSequence pkg = root.getPackageName();
-                if (pkg == null || !pkg.toString().startsWith("com.stepos.ailauncher")) { root.recycle(); continue; }
-                walk(root, out);
-                root.recycle();
-            }
-        } catch (Throwable ignore) { }
+        synchronized (mUaLock) {
+            try {
+                UiAutomation ua = ensureUiAutomation();
+                if (ua == null) return out;
+                SparseArray<List<AccessibilityWindowInfo>> all = ua.getWindowsOnAllDisplays();
+                if (all == null) return out;
+                List<AccessibilityWindowInfo> wins = all.get(display);
+                if (wins == null) return out;
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null || !w.isFocused()) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    try {
+                        CharSequence pkg = root.getPackageName();
+                        if (pkg == null || !pkg.toString().startsWith("com.stepos.ailauncher")) continue;
+                        walk(root, out, 0, false);
+                    } finally {
+                        try { root.recycle(); } catch (Throwable ignore) { }
+                    }
+                }
+            } catch (Throwable ignore) { }
+        }
         return out;
     }
 
-    private void walk(AccessibilityNodeInfo n, JSONArray out) {
-        if (n == null) return;
+    private void walk(AccessibilityNodeInfo n, JSONArray out, int depth, boolean ancestorClickable) {
+        if (n == null || depth > MAX_WALK_DEPTH || out.length() >= MAX_NODES) return;
         try {
+            boolean visible = n.isVisibleToUser();
+            if (!visible) return;
+            Rect r = new Rect();
+            n.getBoundsInScreen(r);
+            int bw = r.width();
+            int bh = r.height();
+            boolean validBounds = bw > 2 && bh > 2 && r.right > 0 && r.bottom > 0;
+
             CharSequence tc = n.getText();
             CharSequence dc = n.getContentDescription();
-            String txt = tc == null ? "" : tc.toString();
-            String desc = dc == null ? "" : dc.toString();
-            if ((txt.length() > 0 || desc.length() > 0)) {
-                Rect r = new Rect();
-                n.getBoundsInScreen(r);
+            String txt = tc == null ? "" : tc.toString().trim();
+            String desc = dc == null ? "" : dc.toString().trim();
+            String id = n.getViewIdResourceName();
+            boolean clickable = n.isClickable();
+            boolean editable = n.isEditable();
+            boolean checkable = n.isCheckable();
+            boolean enabled = n.isEnabled();
+            boolean effClickable = clickable || ancestorClickable;
+
+            boolean hasLabel = txt.length() > 0 || desc.length() > 0;
+            boolean usefulControl = !hasLabel && (clickable || editable || checkable) && enabled
+                    && ((id != null && !id.isEmpty()) || (bw >= 24 && bh >= 24 && bw <= 420 && bh <= 420));
+
+            if (validBounds && (hasLabel || usefulControl)) {
                 JSONObject o = new JSONObject();
                 o.put("text", txt);
                 o.put("desc", desc);
-                String id = n.getViewIdResourceName();
-                if (id != null) o.put("id", id);
+                if (id != null && !id.isEmpty()) o.put("id", id);
                 o.put("cls", String.valueOf(n.getClassName()));
-                o.put("clickable", n.isClickable());
+                o.put("clickable", clickable);
+                if (effClickable && !clickable) o.put("parentClickable", true);
+                o.put("enabled", enabled);
+                if (editable) o.put("editable", true);
+                if (n.isPassword()) o.put("password", true);
+                if (n.isFocused()) o.put("focused", true);
+                if (n.isSelected()) o.put("selected", true);
+                if (n.isChecked()) o.put("checked", true);
                 JSONArray b = new JSONArray();
                 b.put(r.left); b.put(r.top); b.put(r.right); b.put(r.bottom);
                 o.put("bounds", b);
                 out.put(o);
             }
+
             int c = n.getChildCount();
-            for (int i = 0; i < c; i++) {
+            boolean nextAncClick = clickable || (ancestorClickable && depth < 3);
+            for (int i = 0; i < c && out.length() < MAX_NODES; i++) {
                 AccessibilityNodeInfo ch = n.getChild(i);
-                if (ch != null) { walk(ch, out); ch.recycle(); }
+                if (ch != null) {
+                    try { walk(ch, out, depth + 1, nextAncClick); }
+                    finally { try { ch.recycle(); } catch (Throwable ignore) { } }
+                }
             }
         } catch (Throwable ignore) { }
     }
 
-    // ---------------- watch mode: poll main display chat texts, POST to module ----------------
+    /** 通过无障碍树直接找到包含 (x,y) 或匹配 text 的最内层可点击节点并执行 ACTION_CLICK。 */
+    private JSONObject performA11yClick(int display, int x, int y, String text) {
+        JSONObject res = new JSONObject();
+        synchronized (mUaLock) {
+            try {
+                UiAutomation ua = ensureUiAutomation();
+                if (ua == null) {
+                    res.put("ok", false); res.put("error", "no UiAutomation"); return res;
+                }
+                List<AccessibilityWindowInfo> wins = windowsForDisplay(ua, display);
+                if (wins == null || wins.isEmpty()) {
+                    res.put("ok", false); res.put("error", "no windows on display " + display); return res;
+                }
+                AccessibilityNodeInfo[] best = new AccessibilityNodeInfo[1];
+                int[] bestScore = new int[]{Integer.MIN_VALUE};
+                Rect[] bestRect = new Rect[1];
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    findClickCandidate(root, x, y, text == null ? "" : text.trim(), 0, best, bestScore, bestRect);
+                    if (root != best[0]) {
+                        try { root.recycle(); } catch (Throwable ignore) { }
+                    }
+                }
+                if (best[0] == null) {
+                    res.put("ok", false); res.put("error", "no matching a11y node"); return res;
+                }
+                AccessibilityNodeInfo target = best[0];
+                AccessibilityNodeInfo cur = target;
+                boolean clicked = false;
+                String clickedCls = String.valueOf(cur.getClassName());
+                for (int hop = 0; hop < 4 && cur != null; hop++) {
+                    if (cur.isClickable() && cur.isEnabled()) {
+                        clicked = cur.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                        clickedCls = String.valueOf(cur.getClassName());
+                        if (clicked) break;
+                    }
+                    AccessibilityNodeInfo parent = cur.getParent();
+                    if (cur != target) { try { cur.recycle(); } catch (Throwable ignore) { } }
+                    cur = parent;
+                }
+                if (cur != null && cur != target) { try { cur.recycle(); } catch (Throwable ignore) { } }
+                if (!clicked) {
+                    clicked = target.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                try { target.recycle(); } catch (Throwable ignore) { }
+                res.put("ok", clicked);
+                res.put("method", "a11y_click");
+                res.put("cls", clickedCls);
+                if (bestRect[0] != null) {
+                    JSONArray b = new JSONArray();
+                    b.put(bestRect[0].left); b.put(bestRect[0].top); b.put(bestRect[0].right); b.put(bestRect[0].bottom);
+                    res.put("bounds", b);
+                }
+                return res;
+            } catch (Throwable t) {
+                try { res.put("ok", false); res.put("error", String.valueOf(t)); } catch (Throwable ignore) { }
+                return res;
+            }
+        }
+    }
+
+    private void findClickCandidate(AccessibilityNodeInfo n, int x, int y, String wantText, int depth,
+                                    AccessibilityNodeInfo[] best, int[] bestScore, Rect[] bestRect) {
+        if (n == null || depth > MAX_WALK_DEPTH || !n.isVisibleToUser()) return;
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        if (r.width() <= 2 || r.height() <= 2 || r.right <= 0 || r.bottom <= 0) return;
+
+        boolean hasPt = x >= 0 && y >= 0;
+        boolean containsPt = hasPt && r.contains(x, y);
+        String txt = n.getText() == null ? "" : n.getText().toString().trim();
+        String desc = n.getContentDescription() == null ? "" : n.getContentDescription().toString().trim();
+        boolean textMatch = !wantText.isEmpty() && (txt.equals(wantText) || desc.equals(wantText)
+                || txt.contains(wantText) || desc.contains(wantText));
+
+        if (containsPt || textMatch) {
+            int score = 0;
+            if (containsPt) score += 60;
+            if (textMatch) {
+                score += (txt.equals(wantText) || desc.equals(wantText)) ? 90 : 50;
+            }
+            if (n.isClickable()) score += 30;
+            if (n.isEnabled()) score += 10;
+            // Prefer tighter (smaller area) inner widgets when point hits multiple nested views
+            long area = (long) r.width() * (long) r.height();
+            if (area > 0) score -= (int) Math.min(45, area / 40000L);
+            if (score > bestScore[0]) {
+                if (best[0] != null) { try { best[0].recycle(); } catch (Throwable ignore) { } }
+                best[0] = AccessibilityNodeInfo.obtain(n);
+                bestScore[0] = score;
+                bestRect[0] = new Rect(r);
+            }
+        }
+        int c = n.getChildCount();
+        for (int i = 0; i < c; i++) {
+            AccessibilityNodeInfo ch = n.getChild(i);
+            if (ch != null) {
+                try { findClickCandidate(ch, x, y, wantText, depth + 1, best, bestScore, bestRect); }
+                finally { try { ch.recycle(); } catch (Throwable ignore) { } }
+            }
+        }
+    }
+
+    /** 通过 UiAutomation.injectInputEvent 向指定 displayId 注入真实触摸点击（绕开部分 input -d 丢事件问题）。 */
+    private JSONObject performInjectClick(int display, int x, int y) {
+        JSONObject res = new JSONObject();
+        synchronized (mUaLock) {
+            MotionEvent down = null;
+            MotionEvent up = null;
+            try {
+                UiAutomation ua = ensureUiAutomation();
+                if (ua == null) { res.put("ok", false); res.put("error", "no UiAutomation"); return res; }
+                long t0 = SystemClock.uptimeMillis();
+                down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, (float) x, (float) y, 0);
+                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (display >= 0) setEventDisplayId(down, display);
+                boolean ok1 = ua.injectInputEvent(down, true);
+                SystemClock.sleep(45L);
+                long t1 = SystemClock.uptimeMillis();
+                up = MotionEvent.obtain(t0, t1, MotionEvent.ACTION_UP, (float) x, (float) y, 0);
+                up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (display >= 0) setEventDisplayId(up, display);
+                boolean ok2 = ua.injectInputEvent(up, true);
+                res.put("ok", ok1 && ok2);
+                res.put("method", "inject_touch");
+                res.put("displayId", display);
+                res.put("x", x);
+                res.put("y", y);
+                return res;
+            } catch (Throwable t) {
+                try { res.put("ok", false); res.put("error", String.valueOf(t)); } catch (Throwable ignore) { }
+                return res;
+            } finally {
+                if (down != null) try { down.recycle(); } catch (Throwable ignore) { }
+                if (up != null) try { up.recycle(); } catch (Throwable ignore) { }
+            }
+        }
+    }
+
+    private static void setEventDisplayId(MotionEvent ev, int displayId) {
+        try {
+            Method m = sSetDisplayIdMethod;
+            if (m == null) {
+                m = MotionEvent.class.getMethod("setDisplayId", int.class);
+                m.setAccessible(true);
+                sSetDisplayIdMethod = m;
+            }
+            m.invoke(ev, Integer.valueOf(displayId));
+        } catch (Throwable ignore) { }
+    }
+
+    // ---------------- watch mode: poll main display chat texts + HTTP server on :9300 ----------------
 
     private void loop() throws Exception {
         try {
-            Thread t = new Thread(new Runnable() { @Override public void run() { serve(); } });
+            Thread t = new Thread(new Runnable() { @Override public void run() { serve(); } }, "vsui-http");
             t.setDaemon(true);
             t.start();
         } catch (Throwable ignore) { }
@@ -190,7 +421,10 @@ public class VsUiInstr extends Instrumentation {
         while (true) {
             loops++;
             try {
-                if (!postCmd) { try { Thread.sleep(800); } catch (InterruptedException e) { return; } continue; }
+                if (!postCmd) {
+                    try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                    continue;
+                }
                 JSONArray nodes = collectFocused(0);
                 if (loops % 20 == 0) Log.i(TAG, "watch nodes=" + nodes.length() + " token=" + readToken().length());
                 for (int i = 0; i < nodes.length(); i++) {
@@ -216,39 +450,89 @@ public class VsUiInstr extends Instrumentation {
         }
     }
 
-    /** 本地 HTTP：GET /dump?display=N → 节点 JSON（供模块 /vs/nodes 调用）。 */
     private void serve() {
+        ExecutorService pool = Executors.newFixedThreadPool(8);
         try {
-            ServerSocket ss = new ServerSocket(9300, 8, java.net.InetAddress.getByName("127.0.0.1"));
+            ServerSocket ss = new ServerSocket(9300, 16, InetAddress.getByName("127.0.0.1"));
             while (true) {
                 final Socket s = ss.accept();
-                new Thread(new Runnable() { @Override public void run() {
-                    try {
-                        BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
-                        String line = r.readLine();
-                        int display = -1;
-                        if (line != null) {
-                            int q = line.indexOf("display=");
-                            if (q >= 0) {
-                                int e = q + 8;
-                                while (e < line.length() && Character.isDigit(line.charAt(e))) e++;
-                                try { display = Integer.parseInt(line.substring(q + 8, e)); } catch (Throwable ignore) { }
-                            }
-                        }
-                        JSONObject o = new JSONObject();
-                        o.put("ok", true);
-                        o.put("display", display);
-                        o.put("nodes", collect(display));
-                        byte[] b = o.toString().getBytes("UTF-8");
-                        OutputStream out = s.getOutputStream();
-                        out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + b.length + "\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
-                        out.write(b);
-                        out.flush();
-                    } catch (Throwable ignore) { }
-                    finally { try { s.close(); } catch (Throwable ignore) { } }
-                } }).start();
+                pool.execute(new Runnable() {
+                    @Override public void run() {
+                        handleHttp(s);
+                    }
+                });
             }
-        } catch (Throwable ignore) { }
+        } catch (Throwable t) {
+            Log.e(TAG, "serve fatal: " + t);
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private void handleHttp(Socket s) {
+        try {
+            s.setSoTimeout(8000);
+            BufferedReader r = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+            String line = r.readLine();
+            if (line == null) return;
+            String target = "/";
+            int sp1 = line.indexOf(' ');
+            if (sp1 > 0) {
+                int sp2 = line.indexOf(' ', sp1 + 1);
+                target = sp2 > sp1 ? line.substring(sp1 + 1, sp2) : line.substring(sp1 + 1);
+            }
+            int qi = target.indexOf('?');
+            String path = qi < 0 ? target : target.substring(0, qi);
+            Map<String, String> q = parseQuery(qi < 0 ? "" : target.substring(qi + 1));
+
+            int display = parseInt(q.get("display"), -1);
+            JSONObject o;
+            if ("/a11y_click".equals(path)) {
+                int x = parseInt(q.get("x"), -1);
+                int y = parseInt(q.get("y"), -1);
+                String text = decode(q.get("text"));
+                o = performA11yClick(display, x, y, text);
+            } else if ("/click".equals(path)) {
+                int x = parseInt(q.get("x"), -1);
+                int y = parseInt(q.get("y"), -1);
+                o = performInjectClick(display, x, y);
+            } else {
+                o = new JSONObject();
+                o.put("ok", true);
+                o.put("display", display);
+                o.put("nodes", collect(display));
+            }
+            byte[] b = o.toString().getBytes("UTF-8");
+            OutputStream out = s.getOutputStream();
+            out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+                    + b.length + "\r\nConnection: close\r\n\r\n").getBytes("UTF-8"));
+            out.write(b);
+            out.flush();
+        } catch (Throwable ignore) {
+        } finally {
+            try { s.close(); } catch (Throwable ignore) { }
+        }
+    }
+
+    private static Map<String, String> parseQuery(String qs) {
+        Map<String, String> m = new HashMap<String, String>();
+        if (qs == null || qs.isEmpty()) return m;
+        for (String kv : qs.split("&")) {
+            int i = kv.indexOf('=');
+            if (i < 0) m.put(kv, "");
+            else m.put(kv.substring(0, i), kv.substring(i + 1));
+        }
+        return m;
+    }
+
+    private static int parseInt(String s, int def) {
+        if (s == null || s.isEmpty()) return def;
+        try { return Integer.parseInt(s.trim()); } catch (Throwable ignore) { return def; }
+    }
+
+    private static String decode(String s) {
+        if (s == null) return "";
+        try { return URLDecoder.decode(s, "UTF-8"); } catch (Throwable ignore) { return s; }
     }
 
     private String readToken() {

@@ -20,12 +20,43 @@ import de.robv.android.xposed.XposedBridge;
 final class ToolUiGate {
     private static volatile boolean installed = false;
     private static volatile int setToolsLogs = 0;
+    private static volatile Field sDtDisplayName;
+    private static volatile Field sFcName;
+    private static volatile Field sFcParam;
+    private static volatile Method sDtExpanded;
 
     private ToolUiGate() { }
 
+    private static String readFieldStr(Object o, String name) {
+        if (o == null) return "";
+        try {
+            Field fd = null;
+            if ("name".equals(name)) {
+                fd = sFcName;
+                if (fd == null || !fd.getDeclaringClass().isInstance(o)) {
+                    fd = o.getClass().getDeclaredField(name);
+                    fd.setAccessible(true);
+                    sFcName = fd;
+                }
+            } else if ("parameter".equals(name)) {
+                fd = sFcParam;
+                if (fd == null || !fd.getDeclaringClass().isInstance(o)) {
+                    fd = o.getClass().getDeclaredField(name);
+                    fd.setAccessible(true);
+                    sFcParam = fd;
+                }
+            } else {
+                fd = o.getClass().getDeclaredField(name);
+                fd.setAccessible(true);
+            }
+            Object v = fd.get(o);
+            return v == null ? "" : String.valueOf(v);
+        } catch (Throwable t) { return ""; }
+    }
+
     private static String argSummary(Object fObj, String nm) {
         try {
-            String p = String.valueOf(f(fObj, "parameter"));
+            String p = readFieldStr(fObj, "parameter");
             if (p == null || p.isEmpty() || "null".equals(p)) return "";
             org.json.JSONObject o = new org.json.JSONObject(p);
             if ("vs_swipe".equals(nm)) {
@@ -46,7 +77,12 @@ final class ToolUiGate {
                     return "坐标(" + o.optInt("x", 0) + "," + o.optInt("y", 0) + ")";
                 }
             }
-            String[] keys = {"path", "query", "prompt", "app", "cmd", "text", "key", "dir", "keyword"};
+            if ("fs_move".equals(nm) || "fs_copy".equals(nm)) {
+                String fr = o.optString("from", "").trim();
+                String to = o.optString("to", "").trim();
+                if (!fr.isEmpty() && !to.isEmpty()) return cut(baseName(fr) + " → " + baseName(to), 24);
+            }
+            String[] keys = {"question", "message", "path", "from", "query", "prompt", "app", "cmd", "text", "key", "dir", "keyword"};
             for (int i = 0; i < keys.length; i++) {
                 String v = o.optString(keys[i], "").trim();
                 if (!v.isEmpty()) return cut(v, 22);
@@ -59,13 +95,33 @@ final class ToolUiGate {
         return "";
     }
 
+    private static String baseName(String p) {
+        if (p == null) return "";
+        String s = p.replace('\\', '/');
+        while (s.endsWith("/") && s.length() > 1) s = s.substring(0, s.length() - 1);
+        int i = s.lastIndexOf('/');
+        return i >= 0 && i + 1 < s.length() ? s.substring(i + 1) : s;
+    }
+
     private static String cut(String s, int max) {
         if (s == null) return "";
         return s.length() > max ? s.substring(0, max) + "…" : s;
     }
 
     private static String cnName(String nm) {
+        if ("fs_list".equals(nm)) return "列出文件";
+        if ("fs_move".equals(nm)) return "移动/重命名文件";
+        if ("fs_copy".equals(nm)) return "复制文件";
+        if ("fs_mkdir".equals(nm)) return "新建文件夹";
+        if ("fs_delete".equals(nm)) return "删除文件";
+        if ("fs_read".equals(nm)) return "读取文件";
+        if ("fs_write".equals(nm)) return "写入文件";
+        if ("fs_search".equals(nm)) return "搜索文件";
+        if ("sys_cmd".equals(nm)) return "执行系统命令";
         if ("vs_open".equals(nm)) return "打开应用";
+        if ("vs_attach_real".equals(nm)) return "接管真屏";
+        if ("vs_wait_user".equals(nm)) return "等待人工操作";
+        if ("ask_user".equals(nm)) return "向用户提问选择";
         if ("vs_list".equals(nm)) return "查看独立显示";
         if ("vs_switch".equals(nm)) return "切换独立显示";
         if ("vs_tap".equals(nm)) return "点击控件";
@@ -89,12 +145,7 @@ final class ToolUiGate {
     }
 
     private static String f(Object o, String name) {
-        try {
-            Field fd = o.getClass().getDeclaredField(name);
-            fd.setAccessible(true);
-            Object v = fd.get(o);
-            return String.valueOf(v);
-        } catch (Throwable t) { return "?"; }
+        return readFieldStr(o, name);
     }
 
     private static Field field(Class<?> c, String name) throws Throwable {
@@ -131,11 +182,15 @@ final class ToolUiGate {
                             Object a0 = (p.args != null && p.args.length > 0) ? p.args[0] : null;
                             Object r = p.getResult();
                             if (r != null) {
-                                Field df = r.getClass().getDeclaredField("displayName");
-                                df.setAccessible(true);
+                                Field df = sDtDisplayName;
+                                if (df == null || !df.getDeclaringClass().isInstance(r)) {
+                                    df = r.getClass().getDeclaredField("displayName");
+                                    df.setAccessible(true);
+                                    sDtDisplayName = df;
+                                }
                                 Object dn = df.get(r);
                                 String dnStr = dn == null ? "" : String.valueOf(dn).trim();
-                                String nm = a0 == null ? null : String.valueOf(f(a0, "name"));
+                                String nm = a0 == null ? null : readFieldStr(a0, "name");
                                 // Preserve explicit rich displayName sent by ChatRelay (e.g. "步骤 #3 · 点击控件 · 搜索")
                                 boolean hasRichFromRelay = !dnStr.isEmpty() && !"null".equals(dnStr)
                                         && (dnStr.contains("·") || dnStr.startsWith("步骤"));
@@ -245,9 +300,14 @@ final class ToolUiGate {
                             @Override public void run() {
                                 try {
                                     if (fIsExpand.getBoolean(self)) return;
+                                    ViewGroup.LayoutParams lp = card.getLayoutParams();
+                                    boolean needFix = card.getVisibility() != View.GONE
+                                            || (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT)
+                                            || card.getAlpha() != 1f
+                                            || (icon != null && icon.getRotation() != 0f);
+                                    if (!needFix) return;
                                     card.animate().cancel();
                                     card.setVisibility(View.GONE);
-                                    ViewGroup.LayoutParams lp = card.getLayoutParams();
                                     if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
                                         lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
                                         card.setLayoutParams(lp);
@@ -317,18 +377,28 @@ final class ToolUiGate {
                         final Object tool = fTool.get(self);
                         final View detail = (View) fDetail.get(self);
                         if (tool == null || detail == null) return;
-                        Method mn = tool.getClass().getDeclaredMethod("n");
-                        mn.setAccessible(true);
-                        boolean expanded = Boolean.TRUE.equals(mn.invoke(tool));
+                        Method mn = sDtExpanded;
+                        if (mn == null || !mn.getDeclaringClass().isInstance(tool)) {
+                            mn = tool.getClass().getDeclaredMethod("n");
+                            mn.setAccessible(true);
+                            sDtExpanded = mn;
+                        }
+                        final Method fMn = mn;
+                        boolean expanded = Boolean.TRUE.equals(fMn.invoke(tool));
                         if (!expanded) {
                             self.postDelayed(new Runnable() {
                                 @Override public void run() {
                                     try {
                                         Object t2 = fTool.get(self);
-                                        if (t2 != null && Boolean.TRUE.equals(mn.invoke(t2))) return;
+                                        if (t2 != null && Boolean.TRUE.equals(fMn.invoke(t2))) return;
+                                        ViewGroup.LayoutParams lp = detail.getLayoutParams();
+                                        if (detail.getVisibility() == View.GONE
+                                                && (lp == null || lp.height == ViewGroup.LayoutParams.WRAP_CONTENT)
+                                                && detail.getAlpha() == 1f) {
+                                            return;
+                                        }
                                         detail.animate().cancel();
                                         detail.setVisibility(View.GONE);
-                                        ViewGroup.LayoutParams lp = detail.getLayoutParams();
                                         if (lp != null && lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
                                             lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
                                             detail.setLayoutParams(lp);

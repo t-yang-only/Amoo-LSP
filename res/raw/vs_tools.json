@@ -1,70 +1,356 @@
 [
   {
-    "name": "vs_open",
-    "description": "在虚拟屏里打开一个应用。会先创建（复用）虚拟屏，再把应用启动到那块屏上。用户说法示例：在虚拟屏打开淘宝、虚拟屏里开设置、开个虚拟屏跑应用。",
+    "name": "fs_list",
+    "description": "直接列出手机本地存储目录与文件（默认 /storage/emulated/0，无需打开文件管理或虚拟屏）。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "pkg": { "type": "string", "description": "应用包名，如 com.taobao.taobao、com.android.settings" }
+        "path": { "type": "string", "description": "目录或文件路径（如 Download / DCIM / Documents / LLM）" },
+        "recursive": { "type": "string", "description": "是否递归列出（true/false）" },
+        "max_depth": { "type": "string", "description": "递归深度 1..5" },
+        "limit": { "type": "string", "description": "最多返回条数" }
       },
-      "required": ["pkg"]
+      "required": []
+    }
+  },
+  {
+    "name": "fs_move",
+    "description": "直接移动或重命名本机文件或文件夹（无需打开文件管理 App 或虚拟屏）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": { "type": "string", "description": "源文件或目录路径" },
+        "to": { "type": "string", "description": "目标路径或目标目录" },
+        "overwrite": { "type": "string", "description": "是否覆盖已存在目标（true/false）" }
+      },
+      "required": ["from", "to"]
+    }
+  },
+  {
+    "name": "fs_copy",
+    "description": "直接复制本机文件或目录。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "from": { "type": "string", "description": "源文件或目录路径" },
+        "to": { "type": "string", "description": "目标路径或目标目录" },
+        "overwrite": { "type": "string", "description": "是否覆盖已存在目标" }
+      },
+      "required": ["from", "to"]
+    }
+  },
+  {
+    "name": "fs_mkdir",
+    "description": "直接在本机存储新建文件夹。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "目录路径" }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "fs_delete",
+    "description": "直接删除本机文件或目录（顶层核心目录受保护）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "文件或目录路径" },
+        "recursive": { "type": "string", "description": "删除非空目录时传 true" }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "fs_read",
+    "description": "直接读取本机文本文件内容。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "文件路径" },
+        "max_chars": { "type": "string", "description": "最大读取字符数" }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "fs_write",
+    "description": "直接写入或追加本机文本文件。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "文件路径" },
+        "content": { "type": "string", "description": "UTF-8 文本内容" },
+        "append": { "type": "string", "description": "是否追加（true/false）" }
+      },
+      "required": ["path", "content"]
+    }
+  },
+  {
+    "name": "fs_search",
+    "description": "按文件名关键词在本机存储中快速搜索文件或目录。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "文件名关键词或通配符" },
+        "dir": { "type": "string", "description": "起始目录" },
+        "type": { "type": "string", "description": "file 或 dir" }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "sys_cmd",
+    "description": "执行本机轻量 shell 命令（如 df -h / du -sh / date / pm list packages）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cmd": { "type": "string", "description": "要执行的命令" },
+        "timeout_sec": { "type": "string", "description": "超时秒数" }
+      },
+      "required": ["cmd"]
+    }
+  },
+  {
+    "name": "kb_list",
+    "description": "列出个性化知识库 (/storage/emulated/0/LLM/) 目录与文件。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dir": { "type": "string", "description": "相对子目录" },
+        "recursive": { "type": "string", "description": "是否递归" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "kb_read",
+    "description": "读取个性化知识库中的文件。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "相对路径或绝对路径" }
+      },
+      "required": ["path"]
+    }
+  },
+  {
+    "name": "kb_write",
+    "description": "创建或覆写个性化知识库文件。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "相对路径" },
+        "content": { "type": "string", "description": "Markdown 内容" }
+      },
+      "required": ["path", "content"]
+    }
+  },
+  {
+    "name": "kb_append",
+    "description": "向个性化知识库文件追加内容。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string", "description": "相对路径" },
+        "content": { "type": "string", "description": "追加内容" }
+      },
+      "required": ["path", "content"]
+    }
+  },
+  {
+    "name": "kb_search",
+    "description": "在个性化知识库中全文搜索关键词。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "关键词" },
+        "dir": { "type": "string", "description": "限定子目录" }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "vs_open",
+    "description": "在虚拟屏里打开一个第三方 App（支持应用名或包名；普通文件整理请用 fs_* 切勿打开文件管理）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": { "type": "string", "description": "应用名或包名，如 微信 / 淘宝 / com.wisedu.cpdaily" },
+        "pkg": { "type": "string", "description": "兼容字段：应用包名" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_attach_real",
+    "description": "接管真实主屏（displayId=0）进行点击与填表操作；若用户中途切换去其他应用或桌面，目标页面将自动无缝转入虚拟屏继续任务。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "app": { "type": "string", "description": "可选：应用名或包名；留空自动接管当前真屏上的目标应用" },
+        "slot": { "type": "string", "description": "可选：备用虚拟屏槽位 1..4" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_wait_user",
+    "description": "遇到密码/验证码输入或未完整声明支付确认时暂停任务，切至真屏并在悬浮图标亮起提醒标志，待用户操作完成后无缝继续。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string", "description": "password / payment / captcha / confirm" },
+        "title": { "type": "string", "description": "短标题" },
+        "message": { "type": "string", "description": "提醒用户需要完成的操作说明" },
+        "pull_to_real": { "type": "string", "description": "是否自动拉到真屏（默认 true）" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": ["kind", "message"]
+    }
+  },
+  {
+    "name": "ask_user",
+    "description": "在当前对话中弹出交互式选项卡片（复用 Amoo 原生选项卡片）供用户直接选择，绝不结束对话；用户选完后同轮继续完成任务。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": { "type": "string", "description": "问题标题" },
+        "options": { "type": "array", "items": { "type": "string" }, "description": "选项列表" },
+        "subtitle": { "type": "string", "description": "可选副标题说明" },
+        "multi_select": { "type": "string", "description": "是否多选（true/false）" }
+      },
+      "required": ["question", "options"]
     }
   },
   {
     "name": "vs_see",
-    "description": "看虚拟屏现在的画面：把最新一帧存成 PNG 并返回路径和尺寸。用户说法示例：看看虚拟屏、截图看看、现在虚拟屏什么样。",
-    "inputSchema": { "type": "object", "properties": {}, "required": [] }
-  },
-  {
-    "name": "vs_tap",
-    "description": "在虚拟屏上点击。三种用法：① 分数坐标 fx/fy（0~1，相对虚拟屏宽高，推荐配合 vs_see 的截图）；② 绝对像素 x/y；③ 用 text/desc 按界面控件点击（先读控件找到它，再点它的中心）。用户说法示例：点一下搜索框、在虚拟屏点中间、点「设置」。",
+    "description": "截取虚拟屏实时画面并返回图片路径和尺寸。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "fx": { "type": "number", "description": "横向比例 0~1（从左往右）" },
-        "fy": { "type": "number", "description": "纵向比例 0~1（从上往下）" },
-        "x": { "type": "number", "description": "绝对像素 x（可选，优先 fx/fy）" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_tap",
+    "description": "视觉+控件双信号融合点击：可同时传 text/desc 与 fx/fy（0..1）精准消歧命中。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "description": "控件文字" },
+        "desc": { "type": "string", "description": "控件描述" },
+        "fx": { "type": "number", "description": "横向比例 0..1" },
+        "fy": { "type": "number", "description": "纵向比例 0..1" },
+        "x": { "type": "number", "description": "绝对像素 x" },
         "y": { "type": "number", "description": "绝对像素 y" },
-        "text": { "type": "string", "description": "按控件文字点击（与 fx/fy 二选一）" },
-        "desc": { "type": "string", "description": "按控件描述点击" }
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
       },
       "required": []
     }
   },
   {
     "name": "vs_nodes",
-    "description": "读虚拟屏当前界面的控件文字节点（无障碍树），返回带 bounds 的节点列表，用于「按控件点击」。用户说法示例：虚拟屏上都有什么、看看一下控件。",
-    "inputSchema": { "type": "object", "properties": {}, "required": [] }
-  },
-  {
-    "name": "vs_swipe",
-    "description": "在虚拟屏上滑动。用分数坐标（fx1/fy1 → fx2/fy2）或像素坐标。用户说法示例：往下翻一页、往上滑一下。",
+    "description": "读虚拟屏当前可见控件树（已过滤隐藏/零尺寸节点）。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "fx1": { "type": "number", "description": "起点横向比例 0~1" },
-        "fy1": { "type": "number", "description": "起点纵向比例 0~1" },
-        "fx2": { "type": "number", "description": "终点横向比例 0~1" },
-        "fy2": { "type": "number", "description": "终点纵向比例 0~1" },
-        "dur": { "type": "number", "description": "持续时间毫秒，缺省 300" }
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_swipe",
+    "description": "在虚拟屏上滑动。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fx1": { "type": "number", "description": "起点横向比例 0..1" },
+        "fy1": { "type": "number", "description": "起点纵向比例 0..1" },
+        "fx2": { "type": "number", "description": "终点横向比例 0..1" },
+        "fy2": { "type": "number", "description": "终点纵向比例 0..1" },
+        "dur": { "type": "number", "description": "持续时间毫秒" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
       },
       "required": ["fx1", "fy1", "fx2", "fy2"]
     }
   },
   {
     "name": "vs_type",
-    "description": "往虚拟屏当前的输入框里输入文字（ASCII 走 input text；中文走剪贴板粘贴）。用户说法示例：在虚拟屏输入关键词、打上「手机壳」。",
+    "description": "向虚拟屏当前输入框输入文字（支持中文）。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "text": { "type": "string", "description": "要输入的文本" }
+        "text": { "type": "string", "description": "要输入的文本" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
       },
       "required": ["text"]
     }
   },
   {
+    "name": "vs_key",
+    "description": "向虚拟屏发送按键（back / enter / home / del 或 keycode）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "key": { "type": "string", "description": "按键名或键码" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": ["key"]
+    }
+  },
+  {
+    "name": "vs_cmd",
+    "description": "执行自定义手机口令（如 检查root / 列出应用 / back / 知识 索引）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "cmd": { "type": "string", "description": "口令文本" },
+        "slot": { "type": "string", "description": "可选槽位 1..4" }
+      },
+      "required": ["cmd"]
+    }
+  },
+  {
     "name": "vs_close",
-    "description": "关闭虚拟屏并释放资源。用户说法示例：关掉虚拟屏、结束虚拟屏任务。",
-    "inputSchema": { "type": "object", "properties": {}, "required": [] }
+    "description": "关闭虚拟屏与悬浮图标，可自由决定是否同时杀掉应用进程（kill_app=true 杀进程，false 保留进程仅关虚屏与悬浮标）。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slot": { "type": "string", "description": "可选槽位 1..4" },
+        "all": { "type": "string", "description": "传 true 关闭全部" },
+        "kill_app": { "type": "string", "description": "可选：true 杀掉应用进程，false 保留应用进程仅关虚屏与悬浮标" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_search",
+    "description": "联网搜索（Tavily）：返回网页标题、链接、摘要。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": { "type": "string", "description": "搜索关键词" },
+        "max_results": { "type": "number", "description": "返回条数 1..8" }
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "vs_draw",
+    "description": "AI 生图：按提示词生成图片并保存到本机，返回路径。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prompt": { "type": "string", "description": "画面描述" },
+        "size": { "type": "string", "description": "尺寸，默认 1024x1024" }
+      },
+      "required": ["prompt"]
+    }
   }
 ]

@@ -31,6 +31,19 @@ public class JSONArray {
         if (v instanceof Number) return ((Number) v).intValue();
         throw new JSONException("not int at " + i);
     }
+    public int optInt(int i, int def) {
+        Object v = opt(i);
+        if (v instanceof Number) return ((Number) v).intValue();
+        if (v instanceof String) {
+            try { return Integer.parseInt(((String) v).trim()); } catch (Throwable ignore) { }
+        }
+        return def;
+    }
+    public String optString(int i) { return optString(i, ""); }
+    public String optString(int i, String def) {
+        Object v = opt(i);
+        return v == null ? def : String.valueOf(v);
+    }
 
     @Override public String toString() {
         StringBuilder sb = new StringBuilder("[");

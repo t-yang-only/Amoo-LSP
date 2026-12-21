@@ -29,6 +29,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -61,6 +62,9 @@ final class VsScreen {
     static final class Slot {
         final int slot;
         final String name;
+        final Object readerLock = new Object();
+        volatile boolean closed = false;
+        volatile boolean wantFreshFrame = false;
         VirtualDisplay vd;
         ImageReader reader;
         int displayId = -1;
@@ -70,6 +74,8 @@ final class VsScreen {
         volatile long latestAt = 0L;
         volatile String lastPkg = "";
         volatile boolean pulled = false;
+        volatile boolean realTakeover = false;
+        volatile boolean migratedToVirtual = false;
         volatile long pulledAt = 0L;
         volatile String pulledRoot = null;
         volatile String pulledPkg = null;
@@ -159,6 +165,15 @@ final class VsScreen {
         synchronized (LOCK) { return SLOTS.size(); }
     }
 
+    static boolean hasAnyRealTakeover() {
+        synchronized (LOCK) {
+            for (Slot s : SLOTS.values()) {
+                if (s.realTakeover || s.pulled) return true;
+            }
+            return false;
+        }
+    }
+
     static int displayId() { return displayId(0); }
     static int displayId(int slot) {
         Slot s = getSlot(slot);
@@ -224,6 +239,9 @@ final class VsScreen {
                 + ",\"width\":" + s.width + ",\"height\":" + s.height + ",\"dpi\":" + s.dpi
                 + ",\"flags\":" + s.flagsUsed
                 + ",\"pulled\":" + s.pulled
+                + ",\"realTakeover\":" + s.realTakeover
+                + ",\"migratedToVirtual\":" + s.migratedToVirtual
+                + ",\"activeDisplay\":" + s.activeDisplay()
                 + ",\"lastPkg\":\"" + esc(s.lastPkg) + "\""
                 + ",\"hasFrame\":" + (s.latest != null && !s.latest.isRecycled()) + "}";
     }
@@ -248,6 +266,9 @@ final class VsScreen {
                 o.put("hasFrame", s.latest != null && !s.latest.isRecycled());
                 o.put("latestAt", s.latestAt);
                 o.put("pulled", s.pulled);
+                o.put("realTakeover", s.realTakeover);
+                o.put("migratedToVirtual", s.migratedToVirtual);
+                o.put("activeDisplay", s.activeDisplay());
                 o.put("lastPkg", s.lastPkg == null ? "" : s.lastPkg);
                 JSONArray ta = new JSONArray();
                 for (String tk : tasksOnDisplay(s.displayId)) ta.put(tk);
@@ -343,26 +364,70 @@ final class VsScreen {
                 final ImageReader rdr = ImageReader.newInstance(nw, nh, PixelFormat.RGBA_8888, 3);
                 rdr.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                     @Override public void onImageAvailable(ImageReader r) {
-                        Image img = null;
-                        try {
-                            img = r.acquireLatestImage();
-                            if (img == null) return;
-                            Image.Plane p = img.getPlanes()[0];
-                            int w2 = img.getWidth(), h2 = img.getHeight();
-                            int pixelStride = p.getPixelStride();
-                            int rowStride = p.getRowStride();
-                            int rowPadding = rowStride - pixelStride * w2;
-                            Bitmap bmp = Bitmap.createBitmap(w2 + rowPadding / pixelStride, h2, Bitmap.Config.ARGB_8888);
-                            bmp.copyPixelsFromBuffer(p.getBuffer());
-                            Bitmap cropped = (rowPadding == 0) ? bmp : Bitmap.createBitmap(bmp, 0, 0, w2, h2);
-                            if (cropped != bmp) bmp.recycle();
-                            // Do NOT recycle previous s.latest here: UI/see() may still hold a ref; let GC collect safely.
-                            s.latest = cropped;
-                            s.latestAt = SystemClock.uptimeMillis();
-                        } catch (Throwable t) {
-                            Log.w(TAG, "frame pump slot=" + s.slot + ": " + t);
-                        } finally {
-                            if (img != null) img.close();
+                        if (s.closed) return;
+                        synchronized (s.readerLock) {
+                            if (s.closed || s.reader != r) return;
+                            Image img = null;
+                            try {
+                                img = r.acquireLatestImage();
+                                if (img == null) return;
+                                long now = SystemClock.uptimeMillis();
+                                if (s.latest != null && !s.latest.isRecycled()
+                                        && !s.wantFreshFrame && (now - s.latestAt) < 120L) {
+                                    // Drain BufferQueue without burning 12.8MB/frame at 60fps
+                                    return;
+                                }
+                                Image.Plane[] planes = img.getPlanes();
+                                if (planes == null || planes.length == 0) return;
+                                Image.Plane p = planes[0];
+                                ByteBuffer buf = p.getBuffer();
+                                if (buf == null) return;
+                                int w2 = img.getWidth(), h2 = img.getHeight();
+                                int pixelStride = p.getPixelStride();
+                                int rowStride = p.getRowStride();
+                                if (w2 <= 0 || h2 <= 0 || pixelStride <= 0 || rowStride < w2 * pixelStride) return;
+                                int rowPadding = rowStride - pixelStride * w2;
+                                int strideW = w2 + rowPadding / pixelStride;
+                                long needBytes = (long) strideW * (long) h2 * 4L;
+                                Bitmap cropped;
+                                if (rowPadding == 0 && buf.remaining() >= (long) w2 * (long) h2 * 4L) {
+                                    Bitmap bmp = Bitmap.createBitmap(w2, h2, Bitmap.Config.ARGB_8888);
+                                    bmp.copyPixelsFromBuffer(buf);
+                                    cropped = bmp;
+                                } else if (rowPadding > 0 && (rowPadding % pixelStride == 0) && buf.remaining() >= needBytes) {
+                                    Bitmap bmp = Bitmap.createBitmap(strideW, h2, Bitmap.Config.ARGB_8888);
+                                    bmp.copyPixelsFromBuffer(buf);
+                                    cropped = Bitmap.createBitmap(bmp, 0, 0, w2, h2);
+                                    bmp.recycle();
+                                } else {
+                                    int rowBytes = w2 * 4;
+                                    byte[] tight = new byte[rowBytes * h2];
+                                    byte[] rowBuf = new byte[rowBytes];
+                                    int limit = buf.limit();
+                                    int basePos = buf.position();
+                                    for (int row = 0; row < h2; row++) {
+                                        int off = basePos + row * rowStride;
+                                        if (off >= limit) break;
+                                        int avail = Math.min(rowBytes, limit - off);
+                                        buf.position(off);
+                                        buf.get(rowBuf, 0, avail);
+                                        System.arraycopy(rowBuf, 0, tight, row * rowBytes, avail);
+                                    }
+                                    Bitmap bmp = Bitmap.createBitmap(w2, h2, Bitmap.Config.ARGB_8888);
+                                    bmp.copyPixelsFromBuffer(ByteBuffer.wrap(tight));
+                                    cropped = bmp;
+                                }
+                                // Do NOT recycle previous s.latest here: UI/see() may still hold a ref; let GC collect safely.
+                                s.latest = cropped;
+                                s.latestAt = now;
+                                s.wantFreshFrame = false;
+                            } catch (Throwable t) {
+                                Log.w(TAG, "frame pump slot=" + s.slot + ": " + t);
+                            } finally {
+                                if (img != null) {
+                                    try { img.close(); } catch (Throwable ignore) { }
+                                }
+                            }
                         }
                     }
                 }, getPumpHandler());
@@ -461,18 +526,11 @@ final class VsScreen {
             Intent it = ctx.getPackageManager().getLaunchIntentForPackage(cleanPkg);
             if (it == null) return "{\"ok\":false,\"error\":\"找不到可启动的入口: " + esc(cleanPkg) + "\"}";
             String comp = it.getComponent() == null ? "" : it.getComponent().flattenToShortString();
-            // Launch directly onto s.displayId with --activity-no-animation to avoid transition flash
+            // Launch directly onto s.displayId with bounded timeout
             String cmd = "/system/bin/am start --display " + s.displayId + " -n " + comp;
-            ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            StringBuilder out = new StringBuilder();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line;
-            while ((line = r.readLine()) != null) out.append(line).append('\n');
-            int code = p.waitFor();
-            if (code != 0 || out.indexOf("Error") >= 0) {
-                return "{\"ok\":false,\"error\":\"启动失败: " + esc(out.toString().trim()) + "\"}";
+            SuExec.Result sr = SuExec.run(cmd, 12000L);
+            if (sr.timedOut || sr.code != 0 || sr.output.indexOf("Error") >= 0) {
+                return "{\"ok\":false,\"error\":\"启动失败: " + esc(sr.timedOut ? "timeout" : sr.output.trim()) + "\"}";
             }
             s.lastPkg = cleanPkg;
             // Ensure task stays on its target virtual display (2 quick checks, only moves if strayed)
@@ -501,12 +559,10 @@ final class VsScreen {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0 || s.pulled || s.lastPkg == null || s.lastPkg.isEmpty()) return;
         try {
-            ProcessBuilder pb = new ProcessBuilder("su", "-c", "/system/bin/am stack list");
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; String root = null; String disp = null;
-            while ((line = r.readLine()) != null) {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (sr.timedOut || sr.output == null) return;
+            String root = null; String disp = null;
+            for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     root = between(line, "RootTask id=", " ");
                     disp = between(line, "displayId=", " ");
@@ -514,12 +570,10 @@ final class VsScreen {
                 }
                 if (root != null && line.contains("taskId=") && line.contains(" " + s.lastPkg + "/")) {
                     if ("0".equals(disp)) {
-                        new ProcessBuilder("su", "-c", "/system/bin/am display move-stack " + root + " " + s.displayId).start();
+                        SuExec.run("/system/bin/am display move-stack " + root + " " + s.displayId, 4000L);
                     }
                 }
             }
-            r.close();
-            p.waitFor();
         } catch (Throwable ignore) { }
     }
 
@@ -537,11 +591,7 @@ final class VsScreen {
     }
 
     private static boolean isProtectedSystemPkg(String lineOrPkg) {
-        if (lineOrPkg == null) return false;
-        return lineOrPkg.contains("com.android.launcher3")
-                || lineOrPkg.contains("com.stepos.ailauncher")
-                || lineOrPkg.contains("com.android.systemui")
-                || lineOrPkg.contains("com.lead.amoo");
+        return RealScreenPolicy.isProtectedSystemPkg(lineOrPkg);
     }
 
     /** 把 fromDisp 上的 top task 移到 toDisp（无黑闪，回虚屏优先搬回 pulledRoot，绝不误搬桌面）。 */
@@ -554,22 +604,22 @@ final class VsScreen {
                     return moveRootWithNoFlash(sTo.pulledRoot, sTo.pulledPkg == null ? "" : sTo.pulledPkg, 0, toDisp);
                 }
             }
-            Process p = new ProcessBuilder("su", "-c", "/system/bin/am stack list").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; String root = null, disp = null;
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            String root = null, disp = null;
             String chosenRoot = null, chosenLine = null;
-            while ((line = r.readLine()) != null) {
-                if (line.startsWith("RootTask id=")) {
-                    root = between(line, "RootTask id=", " ");
-                    disp = between(line, "displayId=", " ");
-                } else if (root != null && line.contains("taskId=") && line.contains("topActivity=")) {
-                    if (disp != null && disp.equals(String.valueOf(fromDisp))) {
-                        if (fromDisp == 0 && isProtectedSystemPkg(line)) continue;
-                        chosenRoot = root; chosenLine = line; break;
+            if (!sr.timedOut && sr.output != null) {
+                for (String line : sr.output.split("\n")) {
+                    if (line.startsWith("RootTask id=")) {
+                        root = between(line, "RootTask id=", " ");
+                        disp = between(line, "displayId=", " ");
+                    } else if (root != null && line.contains("taskId=") && line.contains("topActivity=")) {
+                        if (disp != null && disp.equals(String.valueOf(fromDisp))) {
+                            if (fromDisp == 0 && isProtectedSystemPkg(line)) continue;
+                            chosenRoot = root; chosenLine = line; break;
+                        }
                     }
                 }
             }
-            r.close(); p.waitFor();
             if (chosenRoot == null) {
                 if (fromDisp == 0 && toDisp > 0) {
                     return "{\"ok\":true,\"alreadyOnVirtual\":true,\"displayId\":" + toDisp + "}";
@@ -596,10 +646,10 @@ final class VsScreen {
         }
         if (dids.isEmpty()) return out;
         try {
-            Process p = new ProcessBuilder("su", "-c", "/system/bin/am stack list").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; int disp = -1;
-            while ((line = r.readLine()) != null) {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (sr.timedOut || sr.output == null) return out;
+            int disp = -1;
+            for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     try { disp = Integer.parseInt(between(line, "displayId=", " ").trim()); } catch (Throwable e) { disp = -1; }
                     continue;
@@ -613,7 +663,6 @@ final class VsScreen {
                     }
                 }
             }
-            r.close(); p.waitFor();
         } catch (Throwable ignore) { }
         return out;
     }
@@ -622,10 +671,10 @@ final class VsScreen {
         List<String> out = new ArrayList<String>();
         if (targetDisp < 0) return out;
         try {
-            Process p = new ProcessBuilder("su", "-c", "/system/bin/am stack list").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; String disp = null;
-            while ((line = r.readLine()) != null) {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (sr.timedOut || sr.output == null) return out;
+            String disp = null;
+            for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
                 if (disp != null && disp.equals(String.valueOf(targetDisp)) && line.contains("taskId=")) {
                     int i = line.indexOf(": ");
@@ -636,7 +685,6 @@ final class VsScreen {
                     }
                 }
             }
-            r.close(); p.waitFor();
         } catch (Throwable ignore) { }
         return out;
     }
@@ -644,19 +692,19 @@ final class VsScreen {
     static String moveTaskByPkg(String pkg, int toDisp) {
         if (pkg == null || pkg.isEmpty()) return "{\"ok\":false,\"error\":\"缺少 pkg\"}";
         try {
-            Process p = new ProcessBuilder("su", "-c", "/system/bin/am stack list").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; String root = null, disp = null, chosen = null; int fromDisp = -1;
-            while ((line = r.readLine()) != null) {
-                if (line.startsWith("RootTask id=")) {
-                    root = between(line, "RootTask id=", " "); disp = between(line, "displayId=", " ");
-                } else if (root != null && line.contains("taskId=") && line.contains(" " + pkg + "/")) {
-                    chosen = root;
-                    try { fromDisp = Integer.parseInt(disp.trim()); } catch (Throwable ignore) { }
-                    break;
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            String root = null, disp = null, chosen = null; int fromDisp = -1;
+            if (!sr.timedOut && sr.output != null) {
+                for (String line : sr.output.split("\n")) {
+                    if (line.startsWith("RootTask id=")) {
+                        root = between(line, "RootTask id=", " "); disp = between(line, "displayId=", " ");
+                    } else if (root != null && line.contains("taskId=") && line.contains(" " + pkg + "/")) {
+                        chosen = root;
+                        try { fromDisp = Integer.parseInt(disp.trim()); } catch (Throwable ignore) { }
+                        break;
+                    }
                 }
             }
-            r.close(); p.waitFor();
             if (chosen == null) return "{\"ok\":false,\"error\":\"找不到任务: " + esc(pkg) + "\"}";
             return moveRootWithNoFlash(chosen, pkg, fromDisp, toDisp);
         } catch (Throwable t) {
@@ -669,11 +717,7 @@ final class VsScreen {
      * 若目标是主屏(0)且原在虚拟屏，先短暂把过渡缩放关闭/搬运再恢复，避免系统跨屏切换插黑帧。
      */
     private static String moveRootWithNoFlash(String chosenRoot, String pkg, int fromDisp, int toDisp) throws Exception {
-        Process q = new ProcessBuilder("su", "-c", "/system/bin/am display move-stack " + chosenRoot + " " + toDisp)
-                .redirectErrorStream(true).start();
-        BufferedReader qr = new BufferedReader(new InputStreamReader(q.getInputStream()));
-        while (qr.readLine() != null) { }
-        qr.close(); q.waitFor();
+        SuExec.run("/system/bin/am display move-stack " + chosenRoot + " " + toDisp, 6000L);
 
         Slot sFrom = getSlotByDisplayId(fromDisp);
         Slot sTo = getSlotByDisplayId(toDisp);
@@ -682,13 +726,236 @@ final class VsScreen {
             if (sFrom.slot == activeSlot) syncLegacyPulled(sFrom);
         } else if (sTo != null) {
             sTo.pulled = false; sTo.pulledAt = 0L; sTo.pulledRoot = null; sTo.pulledPkg = null;
+            if (sTo.realTakeover) sTo.migratedToVirtual = true;
             if (sTo.slot == activeSlot) syncLegacyPulled(sTo);
         }
         return "{\"ok\":true,\"root\":" + chosenRoot + ",\"pkg\":\"" + esc(pkg)
                 + "\",\"from\":" + fromDisp + ",\"to\":" + toDisp + "}";
     }
 
-    /** 看门狗：拉真屏后若主屏顶层不再是那个包，把任务搬回它原来的虚拟屏。 */
+    static boolean isTransientOverlayOrIme(String pkg) {
+        return RealScreenPolicy.isTransientOverlayOrIme(pkg);
+    }
+
+    static boolean shouldMigrateRealSlotToVirtual(boolean isPulled, boolean isRealTakeover,
+                                                  String targetPkg, String topDisplay0Pkg,
+                                                  long elapsedSinceAttachMs) {
+        return RealScreenPolicy.shouldMigrateToVirtual(isPulled, isRealTakeover, targetPkg, topDisplay0Pkg, elapsedSinceAttachMs);
+    }
+
+    /** 解析 displayId=0 当前最顶层的 resumed 包名（包含桌面/Amoo，用于检测用户离开目标应用）。 */
+    static String topResumedPkgOnDisplay0() {
+        try {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (sr.timedOut || sr.output == null) return null;
+            String disp = null;
+            for (String line : sr.output.split("\n")) {
+                if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
+                if ("0".equals(disp) && line.contains("topActivity=")) {
+                    String pkg = extractTopPkg(line);
+                    if (pkg != null && !pkg.isEmpty()) return pkg;
+                }
+            }
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    private static String extractTopPkg(String line) {
+        int k = line.indexOf("topActivity=ComponentInfo{");
+        if (k >= 0) {
+            String t = line.substring(k + "topActivity=ComponentInfo{".length());
+            int j = t.indexOf('/');
+            if (j > 0) return t.substring(0, j).trim();
+        }
+        int i = line.indexOf(": ");
+        if (i > 0) {
+            String tail = line.substring(i + 2);
+            int j = tail.indexOf('/');
+            if (j > 0) return tail.substring(0, j).trim();
+        }
+        return null;
+    }
+
+    /** 在 displayId=0 上查找指定包（或最顶层非系统用户应用）的 [rootTaskId, pkg]。 */
+    static String[] findDisplay0Task(String preferPkg) {
+        try {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (sr.timedOut || sr.output == null) return null;
+            String root = null, disp = null;
+            String firstUserRoot = null, firstUserPkg = null;
+            for (String line : sr.output.split("\n")) {
+                if (line.startsWith("RootTask id=")) {
+                    root = between(line, "RootTask id=", " ");
+                    disp = between(line, "displayId=", " ");
+                    continue;
+                }
+                if (root != null && "0".equals(disp) && line.contains("taskId=")) {
+                    String pkg = extractTopPkg(line);
+                    if (pkg == null || pkg.isEmpty()) continue;
+                    if (preferPkg != null && !preferPkg.isEmpty() && pkg.equals(preferPkg)) {
+                        return new String[]{root, pkg};
+                    }
+                    if (firstUserRoot == null && !isProtectedSystemPkg(pkg) && !isTransientOverlayOrIme(pkg)) {
+                        firstUserRoot = root;
+                        firstUserPkg = pkg;
+                    }
+                }
+            }
+            if (firstUserRoot != null) return new String[]{firstUserRoot, firstUserPkg};
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    /**
+     * 接管真实主屏（displayId=0）进行点击/填表操作，同时在后台预建一个备用虚拟屏槽位。
+     * 一旦用户在任务中途切回桌面或打开其他应用，该目标应用将自动无缝迁入备用虚拟屏继续执行！
+     */
+    static String attachRealScreen(Context ctx, int reqSlot, String appOrPkg) {
+        try {
+            String resolvedPkg = null;
+            if (appOrPkg != null && !appOrPkg.trim().isEmpty()) {
+                resolvedPkg = resolvePackageByLabelOrName(ctx, appOrPkg.trim());
+                if (resolvedPkg == null) {
+                    return "{\"ok\":false,\"error\":\"找不到目标应用: " + esc(appOrPkg) + "\"}";
+                }
+                Intent it = ctx.getPackageManager().getLaunchIntentForPackage(resolvedPkg);
+                if (it != null && it.getComponent() != null) {
+                    String comp = it.getComponent().flattenToShortString();
+                    SuExec.run("/system/bin/am start --display 0 -a android.intent.action.MAIN "
+                            + "-c android.intent.category.LAUNCHER -n " + comp, 10000L);
+                    try { Thread.sleep(650L); } catch (InterruptedException ignore) { }
+                }
+            }
+
+            String[] found = findDisplay0Task(resolvedPkg);
+            if (found == null) {
+                return "{\"ok\":false,\"error\":\"真屏未找到可接管的应用窗口，请先打开目标页面或传入 app 参数\"}";
+            }
+            String rootId = found[0];
+            String targetPkg = found[1];
+
+            // If Amoo chat/launcher is currently sitting on top of the user's form app, bring the target app forward on display 0!
+            String topNow = topResumedPkgOnDisplay0();
+            if (topNow != null && !topNow.equals(targetPkg) && isProtectedSystemPkg(topNow)) {
+                Intent it = ctx.getPackageManager().getLaunchIntentForPackage(targetPkg);
+                if (it != null && it.getComponent() != null) {
+                    SuExec.run("/system/bin/am start --display 0 -a android.intent.action.MAIN "
+                            + "-c android.intent.category.LAUNCHER -n " + it.getComponent().flattenToShortString(), 8000L);
+                    try { Thread.sleep(550L); } catch (InterruptedException ignore) { }
+                    String[] refreshed = findDisplay0Task(targetPkg);
+                    if (refreshed != null) rootId = refreshed[0];
+                }
+            }
+
+            // Pre-create standby virtual display slot so background-to-virtual migration is instant & flicker-free
+            String created = createSlot(ctx, reqSlot, false, 0, 0, 0);
+            int effSlot = reqSlot;
+            try { effSlot = new JSONObject(created).optInt("slot", activeSlotId()); } catch (Throwable ignore) { }
+            Slot s = getSlot(effSlot);
+            if (s == null || s.displayId < 0) {
+                return "{\"ok\":false,\"error\":\"预建备用虚拟屏失败: " + esc(created) + "\"}";
+            }
+            synchronized (LOCK) {
+                s.pulled = true;
+                s.realTakeover = true;
+                s.migratedToVirtual = false;
+                s.pulledAt = SystemClock.uptimeMillis();
+                s.pulledRoot = rootId;
+                s.pulledPkg = targetPkg;
+                s.lastPkg = targetPkg;
+                activeSlot = s.slot;
+                syncLegacyPulled(s);
+            }
+            try {
+                FloatWin.show(ctx);
+                FloatWin.notifySlotChanged();
+            } catch (Throwable ignore) { }
+
+            Log.i(TAG, "attachRealScreen slot=" + s.slot + " pkg=" + targetPkg + " root=" + rootId + " standbyVd=" + s.displayId);
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("mode", "real_screen");
+            out.put("slot", s.slot);
+            out.put("displayId", 0);
+            out.put("standbyVirtualDisplayId", s.displayId);
+            out.put("package", targetPkg);
+            out.put("rootTaskId", rootId);
+            out.put("note", "已接管真实屏幕（displayId=0）操作；若任务途中您切去其他应用或桌面，目标应用将自动转入虚拟屏继续执行");
+            return out.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"真屏接管失败: " + esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    private static String resolvePackageByLabelOrName(Context ctx, String labelOrPkg) {
+        if (labelOrPkg == null || labelOrPkg.isEmpty()) return null;
+        if (labelOrPkg.indexOf('.') > 0 && ctx.getPackageManager().getLaunchIntentForPackage(labelOrPkg) != null) {
+            return labelOrPkg;
+        }
+        String want = labelOrPkg.toLowerCase(java.util.Locale.US);
+        List<android.content.pm.ResolveInfo> ris = ctx.getPackageManager().queryIntentActivities(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
+        if (ris != null) {
+            for (int pass = 0; pass < 3; pass++) {
+                for (android.content.pm.ResolveInfo ri : ris) {
+                    if (ri.activityInfo == null) continue;
+                    CharSequence n = ri.loadLabel(ctx.getPackageManager());
+                    String lab = n == null ? "" : n.toString();
+                    String pn = ri.activityInfo.packageName.toLowerCase(java.util.Locale.US);
+                    boolean hit = (pass == 0) ? lab.equals(labelOrPkg)
+                            : (pass == 1 ? lab.contains(labelOrPkg)
+                            : (pn.endsWith("." + want) || pn.contains("." + want + ".")));
+                    if (hit) return ri.activityInfo.packageName;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * 在执行真屏动作前即时检查目标应用是否已被用户切到后台；若是则立刻搬入备用虚拟屏，
+     * 绝不误操作用户新切出的前台应用！
+     */
+    static boolean ensureSlotDisplaySynced(int slot) {
+        Slot s = getSlot(slot);
+        if (s == null || !s.pulled || s.displayId < 0 || s.pulledPkg == null) return false;
+        String top = topResumedPkgOnDisplay0();
+        long elapsed = SystemClock.uptimeMillis() - s.pulledAt;
+        if (!shouldMigrateRealSlotToVirtual(s.pulled, s.realTakeover, s.pulledPkg, top, elapsed)) {
+            return false;
+        }
+        return migratePulledSlotToVirtual(s, top);
+    }
+
+    private static boolean migratePulledSlotToVirtual(Slot s, String newTopPkg) {
+        try {
+            String targetPkg = s.pulledPkg;
+            String rootToMove = s.pulledRoot;
+            String[] refreshed = findDisplay0Task(targetPkg);
+            if (refreshed != null && refreshed[0] != null && !refreshed[0].isEmpty()) {
+                rootToMove = refreshed[0];
+            }
+            if (rootToMove == null || rootToMove.isEmpty()) return false;
+            SuExec.run("/system/bin/am display move-stack " + rootToMove + " " + s.displayId, 5000L);
+            synchronized (LOCK) {
+                s.pulled = false;
+                s.migratedToVirtual = true;
+                s.pulledAt = 0L;
+                s.pulledRoot = null;
+                s.pulledPkg = null;
+                if (s.slot == activeSlot) syncLegacyPulled(s);
+            }
+            try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
+            Log.i(TAG, "auto-migrated background app " + targetPkg + " (root=" + rootToMove
+                    + ") -> virtual displayId=" + s.displayId + " (foreground switched to " + newTopPkg + ")");
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "migratePulledSlotToVirtual err: " + t);
+            return false;
+        }
+    }
+
+    /** 看门狗：拉真屏或真屏接管后，一旦用户切去其他应用/桌面，立刻把原目标应用搬入备用虚拟屏继续运行。 */
     static boolean watchdog() {
         List<Slot> pulledSlots = new ArrayList<Slot>();
         synchronized (LOCK) {
@@ -698,32 +965,12 @@ final class VsScreen {
         }
         if (pulledSlots.isEmpty()) return false;
         try {
-            Process p = new ProcessBuilder("su", "-c", "/system/bin/am stack list").redirectErrorStream(true).start();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line; String disp = null; String top = null;
-            while ((line = r.readLine()) != null) {
-                if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
-                if ("0".equals(disp) && line.contains("topActivity=")) {
-                    int k = line.indexOf("topActivity=ComponentInfo{");
-                    if (k >= 0) {
-                        String t = line.substring(k + "topActivity=ComponentInfo{".length());
-                        int j = t.indexOf('/'); if (j > 0) top = t.substring(0, j);
-                    }
-                    if (top != null) break;
-                }
-            }
-            r.close(); p.waitFor();
+            String top = topResumedPkgOnDisplay0();
             boolean moved = false;
             long now = SystemClock.uptimeMillis();
             for (Slot s : pulledSlots) {
-                if (now - s.pulledAt < 4000L) continue;
-                if (top != null && s.pulledPkg != null && !top.equals(s.pulledPkg) && !isProtectedSystemPkg(top)) {
-                    Process q = new ProcessBuilder("su", "-c", "/system/bin/am display move-stack " + s.pulledRoot + " " + s.displayId)
-                            .redirectErrorStream(true).start();
-                    q.waitFor();
-                    s.pulled = false; s.pulledAt = 0L; s.pulledRoot = null; s.pulledPkg = null;
-                    if (s.slot == activeSlot) syncLegacyPulled(s);
-                    moved = true;
+                if (shouldMigrateRealSlotToVirtual(s.pulled, s.realTakeover, s.pulledPkg, top, now - s.pulledAt)) {
+                    if (migratePulledSlotToVirtual(s, top)) moved = true;
                 }
             }
             return moved;
@@ -735,21 +982,25 @@ final class VsScreen {
 
     static String see(Context ctx, int slot) {
         Slot s = getSlot(slot);
-        if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create\"}";
+        if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
+        boolean migratedNow = ensureSlotDisplaySynced(s.slot);
         if (s.pulled) {
             try {
                 File dir = new File(ctx.getCacheDir(), "vscreen");
                 if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs failed");
                 File f = new File(dir, "main-" + SystemClock.uptimeMillis() + ".png");
-                Process pp = new ProcessBuilder("su", "-c", "/system/bin/screencap -p " + f.getAbsolutePath())
-                        .redirectErrorStream(true).start();
-                pp.waitFor();
+                SuExec.run("/system/bin/screencap -p " + SuExec.shQuote(f.getAbsolutePath()), 8000L);
                 return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath()) + "\",\"displayId\":0"
+                        + ",\"mode\":\"real_screen\""
                         + ",\"screenW\":" + (s.width > 0 ? s.width : 1200) + ",\"screenH\":" + (s.height > 0 ? s.height : 2670)
                         + ",\"imageW\":" + (s.width > 0 ? s.width : 1200) + ",\"imageH\":" + (s.height > 0 ? s.height : 2670)
                         + ",\"scaleX\":1,\"scaleY\":1}";
             } catch (Throwable ignore) { }
         }
+        if (migratedNow) {
+            try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
+        }
+        s.wantFreshFrame = true;
         long deadline = SystemClock.uptimeMillis() + 3000L;
         while ((s.latest == null || s.latest.isRecycled()) && SystemClock.uptimeMillis() < deadline) {
             try { Thread.sleep(50L); } catch (InterruptedException ignored) { }
@@ -777,34 +1028,43 @@ final class VsScreen {
 
     static String inputSlot(int slot, String action, String... args) {
         Slot s = getSlot(slot);
-        if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create\"}";
+        if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
+        boolean migratedNow = ensureSlotDisplaySynced(s.slot);
+        if (migratedNow) {
+            try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
+        }
         int targetDisp = s.activeDisplay();
         StringBuilder sb = new StringBuilder("/system/bin/input -d ").append(targetDisp).append(' ').append(action);
         for (String a : args) sb.append(' ').append(a);
         String cmd = sb.toString();
         try {
-            ProcessBuilder pb = new ProcessBuilder("su", "-c", cmd);
-            pb.redirectErrorStream(true);
-            Process p = pb.start();
-            StringBuilder out = new StringBuilder();
-            BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
-            String line;
-            while ((line = r.readLine()) != null) out.append(line).append('\n');
-            int code = p.waitFor();
-            if (code != 0) {
-                return "{\"ok\":false,\"error\":\"注入失败: exit=" + code + " " + esc(out.toString().trim()) + "\"}";
+            SuExec.Result sr = SuExec.run(cmd, 8000L);
+            if (sr.timedOut || sr.code != 0) {
+                return "{\"ok\":false,\"error\":\"注入失败: " + (sr.timedOut ? "timeout" : ("exit=" + sr.code + " " + esc(sr.output.trim()))) + "\"}";
             }
             ensureOnVirtual(s.slot);
-            return "{\"ok\":true,\"slot\":" + s.slot + ",\"displayId\":" + targetDisp + "}";
+            return "{\"ok\":true,\"slot\":" + s.slot + ",\"displayId\":" + targetDisp
+                    + (migratedNow ? ",\"migratedToVirtual\":true" : "") + "}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"注入异常: " + esc(String.valueOf(t)) + "\"}";
         }
     }
 
-    static String type(Context ctx, String text) { return type(ctx, 0, text); }
+    static String type(Context ctx, String text) { return type(ctx, 0, text, false); }
 
-    static String type(Context ctx, int slot, String text) {
+    static String type(Context ctx, int slot, String text) { return type(ctx, slot, text, false); }
+
+    static String type(Context ctx, int slot, String text, boolean clearFirst) {
         if (text == null || text.isEmpty()) return "{\"ok\":false,\"error\":\"text 不能为空\"}";
+        if (clearFirst) {
+            try {
+                // Select all (Ctrl+A = 113 + 29) then DEL (67) for clean form field replacement
+                inputSlot(slot, "keycombination", "113", "29");
+                Thread.sleep(80L);
+                inputSlot(slot, "keyevent", "67");
+                Thread.sleep(80L);
+            } catch (Throwable ignore) { }
+        }
         boolean ascii = true;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -850,47 +1110,130 @@ final class VsScreen {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
-    /** 关闭当前槽位（向后兼容旧 /vs/close；若只剩 1 个槽则一并隐藏悬浮窗）。 */
-    static String close() { return closeSlot(0, false); }
+    /** 关闭当前槽位（向后兼容旧 /vs/close；无论是否杀掉应用进程，均释放虚拟屏并关闭悬浮图标）。 */
+    static String close() { return closeSlot(null, 0, false, null); }
 
-    static String closeAll() { return closeSlot(0, true); }
+    static String closeAll() { return closeSlot(null, 0, true, null); }
 
-    static String closeSlot(int reqSlot, boolean all) {
+    static String closeAll(Context ctx, Boolean killAppOverride) { return closeSlot(ctx, 0, true, killAppOverride); }
+
+    static String closeSlot(int reqSlot, boolean all) { return closeSlot(null, reqSlot, all, null); }
+
+    static String closeSlot(Context ctx, int reqSlot, boolean all, Boolean killAppOverride) {
+        boolean defaultKill = false;
+        if (killAppOverride == null && ctx != null) {
+            try { defaultKill = Store.bool(CfgClient.get(ctx), Store.K_CLOSE_KILL_APP, false); } catch (Throwable ignore) { }
+        }
+        boolean killApp = RealScreenPolicy.resolveKillAppOnClose(killAppOverride, defaultKill);
+        List<String> killedPkgs = new ArrayList<String>();
+        List<String> keptPkgs = new ArrayList<String>();
         synchronized (LOCK) {
             if (all) {
                 List<Integer> keys = new ArrayList<Integer>(SLOTS.keySet());
-                for (Integer k : keys) closeSlotInternal(k.intValue());
+                for (Integer k : keys) {
+                    closeSlotInternal(k.intValue(), killApp, killedPkgs, keptPkgs);
+                }
                 syncLegacyPulled(null);
-                try { FloatWin.hide(); } catch (Throwable ignore) { }
-                return "{\"ok\":true,\"closedAll\":true,\"remaining\":0}";
+                try {
+                    if (!FloatWin.hasAttention()) {
+                        FloatWin.force(false);
+                        FloatWin.hide();
+                    }
+                } catch (Throwable ignore) { }
+                return buildCloseJson(-1, true, killApp, killedPkgs, keptPkgs, 0, activeSlotId());
             }
             Slot target = getSlot(reqSlot);
             if (target == null) {
-                try { FloatWin.hide(); } catch (Throwable ignore) { }
-                return "{\"ok\":true,\"remaining\":0}";
+                try {
+                    if (!FloatWin.hasAttention()) {
+                        FloatWin.force(false);
+                        FloatWin.hide();
+                    }
+                } catch (Throwable ignore) { }
+                return buildCloseJson(-1, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
             }
             int closedId = target.slot;
-            closeSlotInternal(closedId);
+            closeSlotInternal(closedId, killApp, killedPkgs, keptPkgs);
             Slot next = currentSlot();
             syncLegacyPulled(next);
             if (next == null) {
-                try { FloatWin.hide(); } catch (Throwable ignore) { }
+                try {
+                    if (!FloatWin.hasAttention()) {
+                        FloatWin.force(false);
+                        FloatWin.hide();
+                    }
+                } catch (Throwable ignore) { }
             } else {
                 try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
             }
-            return "{\"ok\":true,\"closedSlot\":" + closedId + ",\"remaining\":" + SLOTS.size()
-                    + ",\"activeSlot\":" + activeSlotId() + "}";
+            return buildCloseJson(closedId, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
+        }
+    }
+
+    private static String buildCloseJson(int closedSlot, boolean closedAll, boolean killApp,
+                                         List<String> killed, List<String> kept, int remaining, int activeSlotId) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("ok", true);
+            if (closedAll) o.put("closedAll", true);
+            if (closedSlot > 0) o.put("closedSlot", closedSlot);
+            o.put("killApp", killApp);
+            o.put("remaining", remaining);
+            o.put("activeSlot", activeSlotId);
+            o.put("floatHidden", remaining == 0 && !FloatWin.hasAttention());
+            JSONArray ka = new JSONArray();
+            for (String p : killed) ka.put(p);
+            o.put("killedPackages", ka);
+            JSONArray kpa = new JSONArray();
+            for (String p : kept) kpa.put(p);
+            o.put("keptPackages", kpa);
+            return o.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":true,\"killApp\":" + killApp + ",\"remaining\":" + remaining + "}";
         }
     }
 
     private static void closeSlotInternal(int slot) {
+        closeSlotInternal(slot, false, null, null);
+    }
+
+    private static void closeSlotInternal(int slot, boolean killApp, List<String> killedOut, List<String> keptOut) {
         Slot s = SLOTS.remove(slot);
         if (s == null) return;
-        // Release VirtualDisplay cleanly; FLAG_DESTROY_CONTENT_ON_REMOVAL ensures zero reparent flash on display 0
-        try { if (s.vd != null) s.vd.release(); } catch (Throwable ignore) { }
-        try { if (s.reader != null) s.reader.close(); } catch (Throwable ignore) { }
-        s.vd = null;
-        s.reader = null;
+        s.closed = true;
+
+        // Collect candidate app packages before releasing the virtual display
+        java.util.LinkedHashSet<String> pkgs = new java.util.LinkedHashSet<String>();
+        if (s.displayId >= 0) {
+            try { pkgs.addAll(tasksOnDisplay(s.displayId)); } catch (Throwable ignore) { }
+        }
+        if (s.lastPkg != null && !s.lastPkg.trim().isEmpty()) pkgs.add(s.lastPkg.trim());
+        if (s.pulledPkg != null && !s.pulledPkg.trim().isEmpty()) pkgs.add(s.pulledPkg.trim());
+
+        for (String p : pkgs) {
+            if (!RealScreenPolicy.canForceStopPackage(p)) continue;
+            if (killApp) {
+                try {
+                    SuExec.run("/system/bin/am force-stop " + SuExec.shQuote(p), 5000L);
+                    if (killedOut != null && !killedOut.contains(p)) killedOut.add(p);
+                    Log.i(TAG, "closeSlot(" + slot + ") force-stopped " + p);
+                } catch (Throwable t) {
+                    Log.w(TAG, "closeSlot force-stop " + p + " err: " + t);
+                }
+            } else {
+                if (keptOut != null && !keptOut.contains(p)) keptOut.add(p);
+            }
+        }
+
+        // Synchronize with onImageAvailable so ImageReader.close() can never munmap a GraphicBuffer mid-copy (SIGSEGV fix)
+        synchronized (s.readerLock) {
+            try { if (s.reader != null) s.reader.setOnImageAvailableListener(null, null); } catch (Throwable ignore) { }
+            // Release VirtualDisplay cleanly; FLAG_DESTROY_CONTENT_ON_REMOVAL ensures zero reparent flash on display 0
+            try { if (s.vd != null) s.vd.release(); } catch (Throwable ignore) { }
+            try { if (s.reader != null) s.reader.close(); } catch (Throwable ignore) { }
+            s.vd = null;
+            s.reader = null;
+        }
         s.displayId = -1;
         s.latest = null;
     }

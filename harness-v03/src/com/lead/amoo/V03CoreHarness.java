@@ -232,6 +232,147 @@ public final class V03CoreHarness {
                 && upData.optString("rel_path").endsWith("_notes_demo.txt"), upRep.body);
         check("upload_exact_bytes", upData.optInt("bytes") == "hello amoo public repo!".getBytes("UTF-8").length, upRep.body);
 
+        // ---- 10. FsTools path sandbox & non-root command audit ----
+        check("fs_resolve_alias_cn", "/storage/emulated/0/Download/a.txt".equals(FsTools.resolvePath("下载/a.txt")), FsTools.resolvePath("下载/a.txt"));
+        check("fs_resolve_sdcard", "/storage/emulated/0/Documents/b.md".equals(FsTools.resolvePath("/sdcard/Documents/b.md")), FsTools.resolvePath("/sdcard/Documents/b.md"));
+        check("fs_sandbox_block_data", !FsTools.isInsideUserStorage("/data/data/com.termux/files"), "should block /data/data");
+        check("fs_sandbox_block_system", !FsTools.isWritableSafe("/system/bin/sh"), "should block /system");
+        check("fs_protect_root_dirs", !FsTools.isDeletableSafe("/storage/emulated/0/Download")
+                && !FsTools.isDeletableSafe("/storage/emulated/0/DCIM")
+                && FsTools.isDeletableSafe("/storage/emulated/0/Download/tmp.txt"), "protected dirs");
+        check("sys_audit_block_su", FsTools.auditSysCmdRisk("su -c id").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("su -c id"));
+        check("sys_audit_block_ksud", FsTools.auditSysCmdRisk("ksud --version").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ksud --version"));
+        check("sys_audit_block_data_adb", FsTools.auditSysCmdRisk("ls /data/adb").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ls /data/adb"));
+        check("sys_audit_readonly_ok", "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("ls -la /storage/emulated/0/Download | head -n 5")),
+                FsTools.auditSysCmdRisk("ls -la /storage/emulated/0/Download | head -n 5"));
+        check("sys_audit_mutating_needs_approval", FsTools.auditSysCmdRisk("rm /storage/emulated/0/Download/a.txt").startsWith("NEEDS_APPROVAL:"),
+                FsTools.auditSysCmdRisk("rm /storage/emulated/0/Download/a.txt"));
+        check("sys_audit_redir_needs_approval", FsTools.auditSysCmdRisk("echo hi > /storage/emulated/0/Download/x.txt").startsWith("NEEDS_APPROVAL:"),
+                FsTools.auditSysCmdRisk("echo hi > /storage/emulated/0/Download/x.txt"));
+
+        // ---- 11. PermissionGate 4-mode policy engine ----
+        check("perm_default_auto_review", "auto_review".equals(Store.str(def, Store.K_PERM_MODE, "")), Store.str(def, Store.K_PERM_MODE, ""));
+        // ask mode: read allowed, edit/ui/exec prompt
+        check("perm_ask_read_allow", PermissionGate.evaluatePolicy("ask", "fs_list", "{}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_ask_edit_prompt", PermissionGate.evaluatePolicy("ask", "fs_move", "{\"from\":\"Download/a\",\"to\":\"Documents/a\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        check("perm_ask_ui_prompt", PermissionGate.evaluatePolicy("ask", "vs_tap", "{\"text\":\"服务\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        check("perm_ask_exec_prompt", PermissionGate.evaluatePolicy("ask", "sys_cmd", "{\"cmd\":\"ls\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        // accept_edits mode: edit allowed, ui/exec prompt
+        check("perm_accept_edit_allow", PermissionGate.evaluatePolicy("accept_edits", "fs_move", "{\"from\":\"Download/a\",\"to\":\"Documents/a\"}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_accept_ui_prompt", PermissionGate.evaluatePolicy("accept_edits", "vs_open", "{\"app\":\"今日校园\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        check("perm_accept_del_prompt", PermissionGate.evaluatePolicy("accept_edits", "fs_delete", "{\"path\":\"Download/a.txt\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        // auto_review mode: edit/ui/readonly-cmd allowed, delete/mutating-cmd prompt
+        check("perm_review_edit_allow", PermissionGate.evaluatePolicy("auto_review", "fs_move", "{\"from\":\"Download/a\",\"to\":\"Documents/a\"}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_review_ro_cmd_allow", PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"df -h /storage/emulated/0\"}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_review_mut_cmd_prompt", PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"mv a b\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        check("perm_review_del_prompt", PermissionGate.evaluatePolicy("auto_review", "fs_delete", "{\"path\":\"Download/a.txt\"}", false).action == PermissionGate.ACT_PROMPT, "");
+        // full_access mode: normal ops allowed, STILL hard-blocks su & protected paths!
+        check("perm_full_del_allow", PermissionGate.evaluatePolicy("full_access", "fs_delete", "{\"path\":\"Download/a.txt\"}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_full_still_blocks_su", PermissionGate.evaluatePolicy("full_access", "sys_cmd", "{\"cmd\":\"su -c id\"}", false).action == PermissionGate.ACT_DENY, "");
+        check("perm_full_still_blocks_protected_dir", PermissionGate.evaluatePolicy("full_access", "fs_delete", "{\"path\":\"Download\"}", false).action == PermissionGate.ACT_DENY, "");
+
+        // ---- 12. Dual Vision + Accessibility Node scoring & coord normalization ----
+        String sampleDump = "{\"ok\":true,\"nodes\":["
+                + "{\"text\":\"服务\",\"desc\":\"\",\"id\":\"header_title\",\"cls\":\"TextView\",\"clickable\":false,\"parentClickable\":false,\"enabled\":true,\"bounds\":[0,80,1200,200]},"
+                + "{\"text\":\"服务\",\"desc\":\"服务标签\",\"id\":\"tab_service\",\"cls\":\"TextView\",\"clickable\":true,\"parentClickable\":true,\"enabled\":true,\"bounds\":[360,2480,540,2620]}"
+                + "]}";
+        // Vision hint near bottom tab (fx=0.38, fy=0.95) must pick bottom clickable tab, not top header!
+        VsUi.NodeHit hitBottom = VsUi.scoreBestFromDump(sampleDump, "服务", "", 0.38, 0.95, 1200, 2670);
+        check("dual_score_picks_clickable_near_hint", hitBottom != null && hitBottom.cy > 2400 && hitBottom.clickable,
+                hitBottom == null ? "null" : ("cy=" + hitBottom.cy));
+        String[] warn = new String[1];
+        check("coord_norm_frac", VsCmd.normalizeCoordToPx(0.5, 1200, warn) == 600, "");
+        check("coord_norm_percent", VsCmd.normalizeCoordToPx(50.0, 1200, warn) == 600, "got=" + VsCmd.normalizeCoordToPx(50.0, 1200, warn));
+        check("coord_norm_pixel", VsCmd.normalizeCoordToPx(540.0, 1200, warn) == 540, "got=" + VsCmd.normalizeCoordToPx(540.0, 1200, warn));
+
+        // ---- 13. Official auto bridge: AbilityGate arg parser & ChatRelay direct slash commands ----
+        Map<String, Object> abArgs = new HashMap<String, Object>();
+        abArgs.put("invokeParamsJson", "{\"method\":\"fs_move\",\"params\":{\"from\":\"Download/a.txt\",\"to\":\"Documents/\"}}");
+        String[] parsedAb = AbilityGate.extractMethodAndParams(abArgs);
+        check("ability_extract_method", "fs_move".equals(parsedAb[0]) && parsedAb[1].contains("Download/a.txt"),
+                parsedAb[0] + " / " + parsedAb[1]);
+        check("ability_custom_names", AbilityGate.isCustomToolName("fs_move")
+                && AbilityGate.isCustomToolName("sys_cmd")
+                && AbilityGate.isCustomToolName("kb_read")
+                && AbilityGate.isCustomToolName("vs_tap")
+                && !AbilityGate.isCustomToolName("gui_agent"), "");
+        check("direct_cmd_detect", ChatRelay.isDirectCommand("/fs ls Download")
+                && ChatRelay.isDirectCommand("/sys df -h")
+                && ChatRelay.isDirectCommand("/tools")
+                && ChatRelay.isDirectCommand("vs:列出应用")
+                && !ChatRelay.isDirectCommand("帮我查查课程表"), "");
+
+        // ---- 14. DSML leaked tool_call recovery ----
+        Map<Integer, String[]> dsmlCalls = new HashMap<Integer, String[]>();
+        int dsmlN = ChatRelay.parseDsmlToolCalls(
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"vs_tap\"><｜DSML｜ parameter name=\"text\" string=\"true\">学期理论课表</｜DSML｜ parameter><｜DSML｜ parameter name=\"slot\" string=\"true\">1</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+                dsmlCalls);
+        check("dsml_recovery_parses_call", dsmlN == 1 && "vs_tap".equals(dsmlCalls.get(0)[1])
+                && dsmlCalls.get(0)[2].contains("学期理论课表"), "n=" + dsmlN);
+
+        // ---- 15. Real-screen takeover & automatic background-to-virtual migration policy ----
+        check("real_migrate_stay_same_app", !VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.demo.form", 5000L), "");
+        check("real_migrate_grace_period", !VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.tencent.mm", 800L), "");
+        check("real_migrate_ignore_ime", !VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.google.android.inputmethod.latin", 5000L), "");
+        check("real_migrate_ignore_sysui", !VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.android.systemui", 5000L), "");
+        check("real_migrate_on_other_app", VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.tencent.mm", 3000L), "");
+        check("real_migrate_on_home_launcher", VsScreen.shouldMigrateRealSlotToVirtual(true, true, "com.demo.form", "com.stepos.ailauncher", 3000L), "");
+        check("pulled_non_takeover_keeps_launcher", !VsScreen.shouldMigrateRealSlotToVirtual(true, false, "com.demo.form", "com.stepos.ailauncher", 6000L), "");
+
+        // ---- 16. Password & incomplete payment safety detection ----
+        check("pay_detect_confirm_btn", UserWaitGate.isPaymentConfirmTap("立即支付", "")
+                && UserWaitGate.isPaymentConfirmTap("", "确认付款 ¥99")
+                && !UserWaitGate.isPaymentConfirmTap("加入购物车", ""), "");
+        UserWaitGate.PaymentAudit payIncomplete = UserWaitGate.auditPaymentTap("立即支付", "", "帮我买一杯咖啡");
+        check("pay_incomplete_pauses", payIncomplete.isPayTap && !payIncomplete.complete
+                && payIncomplete.missingReason.contains("金额") && payIncomplete.missingReason.contains("支付方式"),
+                payIncomplete.missingReason);
+        UserWaitGate.PaymentAudit payComplete = UserWaitGate.auditPaymentTap("立即支付", "", "确认支付 28.5元，用微信支付买这杯美式");
+        check("pay_complete_allowed", payComplete.isPayTap && payComplete.complete, payComplete.missingReason);
+        check("pwd_hint_detect", UserWaitGate.isPasswordFieldHint("请输入支付密码", "", "", false)
+                && UserWaitGate.isPasswordFieldHint("", "", "et_sms_otp", false)
+                && !UserWaitGate.isPasswordFieldHint("请输入姓名", "", "et_name", false), "");
+        String pwdDump = "{\"ok\":true,\"nodes\":[{\"text\":\"\",\"desc\":\"密码\",\"editable\":true,\"focused\":true,\"password\":true,\"bounds\":[100,400,900,520]}]}";
+        String plainDump = "{\"ok\":true,\"nodes\":[{\"text\":\"张三\",\"desc\":\"姓名\",\"editable\":true,\"focused\":true,\"bounds\":[100,400,900,520]}]}";
+        check("pwd_focused_node_detect", UserWaitGate.hasFocusedPasswordNode(pwdDump)
+                && !UserWaitGate.hasFocusedPasswordNode(plainDump), "");
+
+        // ---- 17. Interactive ask_user options parsing & non-terminating result envelope ----
+        java.util.List<AskUserGate.QuestionSpec> q1 = AskUserGate.parseQuestions(
+                "{\"question\":\"请选择提交方式\",\"subtitle\":\"填表完成后\",\"options\":[\"仅保存草稿\",\"直接提交\"]}");
+        check("ask_parse_array_opts", q1.size() == 1 && q1.get(0).options.size() == 2
+                && "仅保存草稿".equals(q1.get(0).options.get(0)) && !q1.get(0).multiSelect, "");
+        java.util.List<AskUserGate.QuestionSpec> q2 = AskUserGate.parseQuestions(
+                "{\"question\":\"选择导出格式\",\"multi_select\":true,\"options\":\"PDF | Markdown | Word\"}");
+        check("ask_parse_delimited_opts", q2.size() == 1 && q2.get(0).options.size() == 3 && q2.get(0).multiSelect, "");
+        String askRes = AskUserGate.buildResultJson("ask-1", "native_card", java.util.Arrays.asList("仅保存草稿"), false, false);
+        JSONObject askResObj = new JSONObject(askRes);
+        check("ask_result_envelope", askResObj.optBoolean("ok", false)
+                && "native_card".equals(askResObj.optString("via"))
+                && "仅保存草稿".equals(askResObj.optString("selected"))
+                && askResObj.optString("note").contains("继续"), askRes);
+
+        // ---- 18. PermissionGate & AbilityGate support for new tools ----
+        check("perm_ask_user_read_allow", PermissionGate.evaluatePolicy("ask", "ask_user", "{}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_wait_user_read_allow", PermissionGate.evaluatePolicy("ask", "vs_wait_user", "{}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("perm_attach_real_ui_prompt_in_ask", PermissionGate.evaluatePolicy("ask", "vs_attach_real", "{}", false).action == PermissionGate.ACT_PROMPT, "");
+        check("perm_attach_real_allow_in_review", PermissionGate.evaluatePolicy("auto_review", "vs_attach_real", "{}", false).action == PermissionGate.ACT_ALLOW, "");
+        check("ability_accepts_ask_user", AbilityGate.isCustomToolName("ask_user")
+                && AbilityGate.isCustomToolName("vs_attach_real")
+                && AbilityGate.isCustomToolName("vs_wait_user"), "");
+
+        // ---- 19. Virtual display close: optional kill_app + protected package safety ----
+        check("store_close_kill_default_false", !Store.bool(def, Store.K_CLOSE_KILL_APP, true), "");
+        check("close_kill_override_wins", RealScreenPolicy.resolveKillAppOnClose(Boolean.TRUE, false)
+                && !RealScreenPolicy.resolveKillAppOnClose(Boolean.FALSE, true)
+                && !RealScreenPolicy.resolveKillAppOnClose(null, false)
+                && RealScreenPolicy.resolveKillAppOnClose(null, true), "");
+        check("force_stop_protects_core_pkgs", RealScreenPolicy.canForceStopPackage("com.wisedu.cpdaily")
+                && !RealScreenPolicy.canForceStopPackage("com.stepos.ailauncher")
+                && !RealScreenPolicy.canForceStopPackage("com.android.systemui")
+                && !RealScreenPolicy.canForceStopPackage("com.lead.amoo")
+                && !RealScreenPolicy.canForceStopPackage("com.lead.vsui"), "");
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -35,6 +35,8 @@ public final class Store {
     public static final String K_VS_SERVER = "vs_server";   // 虚拟屏控制面（默认关，需重启 Amoo 生效）
     public static final String K_CTX_TOKENS = "ctx_tokens"; // 目标上下文窗口 token 数（默认 65536 = 64K，自动按模型上限适配）
     public static final String K_CTX_COMPRESS = "ctx_compress"; // 超预算时自动结构化压缩较早上下文（默认开）
+    public static final String K_PERM_MODE = "perm_mode"; // ask / accept_edits / auto_review / full_access
+    public static final String K_CLOSE_KILL_APP = "close_kill_app"; // 关闭虚拟屏时是否同步杀掉应用进程（默认关：保留进程，仅关虚屏与悬浮标）
 
     private Store() { }
 
@@ -70,6 +72,8 @@ public final class Store {
             o.put(K_COZE_BASE, "");
             o.put(K_CTX_TOKENS, "65536");
             o.put(K_CTX_COMPRESS, "true");
+            o.put(K_PERM_MODE, "auto_review");
+            o.put(K_CLOSE_KILL_APP, "false");
         } catch (Throwable ignore) { }
         return o;
     }
@@ -108,6 +112,8 @@ public final class Store {
             o.put(K_COZE_BASE, sp.getString(K_COZE_BASE, ""));
             o.put(K_CTX_TOKENS, sp.getString(K_CTX_TOKENS, "65536"));
             o.put(K_CTX_COMPRESS, sp.getString(K_CTX_COMPRESS, "true"));
+            o.put(K_PERM_MODE, sp.getString(K_PERM_MODE, "auto_review"));
+            o.put(K_CLOSE_KILL_APP, sp.getString(K_CLOSE_KILL_APP, "false"));
         } catch (Throwable ignore) { }
         return o;
     }

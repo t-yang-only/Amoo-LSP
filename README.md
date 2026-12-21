@@ -22,14 +22,30 @@
 - **Zero cross-session bleed**: `/v1/conversation/create` generates a unique `agent:main:<UUID>` per chat, drops legacy shared keys, and isolates per-conversation history & summaries.
 - **Unified 64K target window**: Defaults to `65536` tokens (`K_CTX_TOKENS`), automatically caps to each model's maximum context window (plus runtime learning from HTTP 400 `maximum context length` errors), and performs structured compaction + old-screenshot pruning while preserving valid `assistant(tool_calls)` / `tool` message pairing.
 
-### 4. Multi-Virtual-Display Automation, Vision Ruler & Personalized LLM KB
+### 4. Non-Root Direct File Tools & 4-Tier Permission Control
+- **Zero-virtual-screen local file management** (`FsTools`, `SuExec#runUnprivileged`): `fs_list`, `fs_move`, `fs_copy`, `fs_mkdir`, `fs_delete`, `fs_read`, `fs_write`, `fs_search` execute via pure Java File I/O strictly sandboxed inside `/storage/emulated/0` (no virtual display, no `com.stepos.filemanager`, no `su`), while `sys_cmd` runs strictly unprivileged (`untrusted_app` SELinux context) and hard-blocks any privilege escalation (`su`, `ksud`, `magisk`, `sudo`) or system-partition access.
+- **4-level permission control in the model switcher panel** (`PermissionGate`, `PermissionDialog`, `InputUi`, `SettingsActivity`):
+  - **请求批准 (`ask`)**: Prompt before any unapproved edit, UI action, or command.
+  - **接受编辑 (`accept_edits`)**: Auto-approve file & KB edits; prompt on UI actions, deletions, and commands.
+  - **替我批准 (`auto_review`, default)**: Policy reviewer auto-approves safe edits, UI steps, and read-only non-root commands; escalates file deletions and mutating commands to a live Obsidian Glass floating approval card (`拒绝` / `本类免问` / `允许本次`).
+  - **完全访问 (`full_access`)**: Never prompt before edits or commands (hard privilege-escalation & protected-directory blocks remain enforced).
+
+### 5. Official `auto` Mode Custom Tools, Dual-Signal Clicking & In-Chat Interactive Options
+- **Official `auto` bridge** (`AbilityGate`, `RouteThinkGate`, `VsMcpService`): Dynamically injects all custom tools (`fs_*`, `sys_cmd`, `kb_*`, `vs_*`, `ask_user`) into `AbilityListExecutor#appendGuiAgentIfMissing` and dispatches calls via `AbilityCallExecutor#execute` -> loopback `/vs/tool`; also supports instant local slash commands (`/fs`, `/sys`, `/kb`, `/vs`, `/cmd`, `/tool`, `/tools`) directly in `auto` mode.
+- **Native in-chat interactive choice card (`ask_user`, without ending the conversation)** (`AskUserBridge`, `AskUserGate`, `AskUserOverlay`): Reflects Amoo's official native `BaseInputView#bf` / `FloatingCardController#u1` + `com.stepos.ailauncher.chat.view.P` choice card directly above Amoo's input bar when Amoo is in foreground (with a seamless Obsidian Glass overlay choice sheet + floating badge fallback when Amoo is backgrounded). Once the user taps an option, the result returns straight to the active tool loop so the agent continues the exact same turn seamlessly.
+- **Dual-signal Vision + Accessibility clicking** (`VsUiInstr`, `VsUi`, `VsCmd`): Filters invisible/zero-size nodes, emits `clickable`/`enabled`/`editable`/`password`/`focused`/`parentClickable`, scores multi-candidate matches with `(fx, fy)` proximity disambiguation (`dual_snap` vs `vision_override`), normalizes fraction/percentage/pixel coordinates cleanly, and falls back across `input -d tap` -> `UiAutomation.injectInputEvent` (`/click`) -> `ACTION_CLICK` (`/a11y_click`).
+
+### 6. Real-Screen Form Takeover, Sensitive Wait Gate & Flexible Virtual-Display Lifecycle
+- **Real-screen takeover + automatic background-to-virtual migration** (`vs_attach_real`, `VsScreen`, `RealScreenPolicy`): Explicitly takes over physical `displayId=0` for direct form filling and clicks while pre-allocating a standby virtual display slot; if the user switches to Home or any other app mid-task, `VsScreen` automatically moves the form app onto the standby virtual display (`migratedToVirtual=true`) and keeps running uninterrupted without mis-clicking the new foreground app.
+- **Password / incomplete payment wait gate + floating icon attention badge** (`vs_wait_user`, `UserWaitGate`, `FloatWin`): Automatically intercepts final payment buttons (`立即支付` / `确认支付` / `确认付款` / `确认转账` / `免密支付`) whenever the user's request omits complete payment authorization (explicit verb + exact amount + payment method), and pauses on focused password/PIN/OTP fields (`node.isPassword()` / password hints). Automatically pulls the target page to real screen, lights up a pulsing amber/coral `!` attention badge + compact reminder pill beside the borderless floating icon, and resumes seamlessly when the user taps `已完成，继续`.
+- **Flexible virtual-display close (`kill_app` keep vs kill + always close display & float icon)** (`VsScreen`, `FloatWin`, `SettingsActivity`, `Store.K_CLOSE_KILL_APP`): Both the AI tool (`vs_close(kill_app?)`) and the expanded floating window (`关闭` -> `仅关虚屏` / `关闭并杀进程`) let you freely decide whether to keep the app process alive or `force-stop` it (protected system/launcher packages are never killed) while **always** releasing the virtual display and hiding the floating icon cleanly.
 - **Up to 4 decoupled virtual displays** (`VsScreen`, `VsService` with Android 14+ `specialUse` FGS, `FreezeHook`, `FloatWin`): Headless screen-off task execution (`TaskPushEngine` / `TaskPushReceiver`), glitch-free slot switching, and local loopback control plane (`127.0.0.1:9100`, token-gated via `X-Amoo-Vs`).
 - **Real vision + 0.1–0.9 coordinate grid ruler**: `vs_see` attaches JPEG screenshots overlaid in-memory with a normalized `0.1–0.9` coordinate ruler so vision-capable models can accurately click WebView elements via `vs_tap(fx, fy)` even when absent from the accessibility tree (with automatic text-only fallback for non-vision models).
 - **Personalized knowledge base & binary uploads** (`KbStore`, `/v1/files/upload`): Sandboxed under `/storage/emulated/0/LLM/` (`me/`, `memory/`, `apps/`, `skills/`, `tasks/`, `uploads/`, `scratch/`) with path-traversal protection and explicit `kb_root` / `rel_path` / `abs_path` responses.
 - **Custom image generation & Tavily web search** (`vs_draw`, `vs_search`): Non-destructive toggles to switch between custom APIs and official defaults without losing keys.
 
-### 5. Stability & Audit Controls
-- **Crash guards**: `VsService` uses `FOREGROUND_SERVICE_SPECIAL_USE` + `onTimeout()` to avoid Android 15/16 6-hour `dataSync` FGS crashes; `RouteThinkGate#hookCozeCancelCrashGuard` prevents `CozeClient$b#c` crashes on unreadable OkHttp `EventSource` response bodies (`lf.h`).
+### 7. Stability & Audit Controls
+- **Crash & ANR guards**: `VsScreen` synchronizes `ImageReader` teardown/frame copy (preventing native SIGSEGV); `SuExec` bounds every subprocess with strict timeouts & 512KB output caps; `VsServer` & `VsUiInstr` enforce bounded thread pools and socket timeouts; `ToolUiGate` & `ThinkUiGate` cache reflection lookups off the hot UI path; `VsService` uses `FOREGROUND_SERVICE_SPECIAL_USE` + `onTimeout()`; `RouteThinkGate#hookCozeCancelCrashGuard` prevents `CozeClient$b#c` crashes on unreadable OkHttp `EventSource` response bodies (`lf.h`).
 - **Client-side audit & query-rewrite toggles** (`Hook`): Optional switches to bypass client-side content audit and sensitive-term query rewriting.
 
 ---
@@ -49,7 +65,7 @@ Amoo-LSP/
 │   └── MCP-CONTRACT.md       # Ability MCP 19-tool schema contract
 ├── harness/                  # AbilityGate offline JVM harness (35 cases + 4 mutation tests)
 ├── harness-chat/             # ChatGate, Coze Seam, MCP Shape/Ability/Demo offline JVM harnesses
-├── harness-v03/              # v0.3 Core offline JVM unit tests (49 assertions on real classes)
+├── harness-v03/              # Core offline JVM unit tests (106 assertions on 14 real classes)
 └── tools/                    # Offline guards, Coze shim, fake-adb tests, unified verify.ps1
 ```
 
@@ -100,7 +116,7 @@ Included offline verification gates:
   - `harness-chat/run-chat-harness.ps1`: `ChatGate` (14 assertions + 1 mutation test + key-drift check)
   - `harness-chat/run-seam.ps1`: `ChatGate` → local Coze HTTP/SSE seam (14 assertions)
   - `harness-chat/run-mcp-shape.ps1`, `run-mcp-ability.ps1`, `run-mcp-demo.ps1`: MCP JSON-RPC & binder bridge (54 assertions)
-  - `harness-v03/run-v03-core.ps1`: `Store`, `RouteThinkGate`, `ModelApi`, `KbStore`, `ChatRelay` (49 assertions covering 64K context adaptation, error-regex cap learning, loop compaction, UUID isolation, step payloads, multipart uploads, and KB traversal protection)
+  - `harness-v03/run-v03-core.ps1`: 14 real production classes (`Store`, `RouteThinkGate`, `ModelApi`, `KbStore`, `SuExec`, `FsTools`, `PermissionGate`, `RealScreenPolicy`, `UserWaitGate`, `AskUserGate`, `VsUi`, `VsCmd`, `AbilityGate`, `ChatRelay` — 106 assertions covering real-screen background-to-virtual migration, optional `kill_app` close policy & core-package protection, incomplete payment & password field detection, `ask_user` choice parsing & continuation envelope, non-root file sandboxing, privilege-escalation blocking, 4-tier permission policies, dual-signal node/vision scoring, coordinate normalization, official `auto` tool/command bridge, DSML leaked tool-call recovery, 64K context adaptation, loop compaction, UUID isolation, and multipart uploads)
 - **Protocol & CLI Contract Tests**: `test-coze-shim` (14), `test-coze-sse` (9), `test-dev-check` (20), `test-device-day` (31), `test-shared-lib` (13)
 
 ---

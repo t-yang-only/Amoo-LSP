@@ -1,12 +1,33 @@
 {
-  "serverExts": { "versionCode": 1 },
+  "serverExts": { "versionCode": 4 },
   "toolExts": [
+    { "toolName": "fs_list", "ext": { "classification": "FS/List", "timeout": 30 } },
+    { "toolName": "fs_move", "ext": { "classification": "FS/Move", "timeout": 30 } },
+    { "toolName": "fs_copy", "ext": { "classification": "FS/Copy", "timeout": 60 } },
+    { "toolName": "fs_mkdir", "ext": { "classification": "FS/Mkdir", "timeout": 20 } },
+    { "toolName": "fs_delete", "ext": { "classification": "FS/Delete", "timeout": 30 } },
+    { "toolName": "fs_read", "ext": { "classification": "FS/Read", "timeout": 30 } },
+    { "toolName": "fs_write", "ext": { "classification": "FS/Write", "timeout": 30 } },
+    { "toolName": "fs_search", "ext": { "classification": "FS/Search", "timeout": 30 } },
+    { "toolName": "sys_cmd", "ext": { "classification": "Sys/Cmd", "timeout": 30 } },
+    { "toolName": "kb_list", "ext": { "classification": "KB/List", "timeout": 20 } },
+    { "toolName": "kb_read", "ext": { "classification": "KB/Read", "timeout": 20 } },
+    { "toolName": "kb_write", "ext": { "classification": "KB/Write", "timeout": 20 } },
+    { "toolName": "kb_append", "ext": { "classification": "KB/Append", "timeout": 20 } },
+    { "toolName": "kb_search", "ext": { "classification": "KB/Search", "timeout": 30 } },
     { "toolName": "vs_open", "ext": { "classification": "VS/Open", "timeout": 60 } },
+    { "toolName": "vs_attach_real", "ext": { "classification": "VS/RealTakeover", "timeout": 60 } },
+    { "toolName": "vs_wait_user", "ext": { "classification": "VS/WaitUser", "timeout": 300 } },
+    { "toolName": "ask_user", "ext": { "classification": "Chat/AskUser", "timeout": 240 } },
     { "toolName": "vs_see", "ext": { "classification": "VS/Capture", "timeout": 60 } },
     { "toolName": "vs_tap", "ext": { "classification": "VS/Input", "timeout": 60 } },
     { "toolName": "vs_nodes", "ext": { "classification": "VS/Query", "timeout": 60 } },
     { "toolName": "vs_swipe", "ext": { "classification": "VS/Input", "timeout": 60 } },
     { "toolName": "vs_type", "ext": { "classification": "VS/Input", "timeout": 60 } },
-    { "toolName": "vs_close", "ext": { "classification": "VS/Close", "timeout": 60 } }
+    { "toolName": "vs_key", "ext": { "classification": "VS/Input", "timeout": 30 } },
+    { "toolName": "vs_cmd", "ext": { "classification": "VS/Cmd", "timeout": 60 } },
+    { "toolName": "vs_close", "ext": { "classification": "VS/Close", "timeout": 30 } },
+    { "toolName": "vs_search", "ext": { "classification": "Web/Search", "timeout": 60 } },
+    { "toolName": "vs_draw", "ext": { "classification": "Media/Draw", "timeout": 180 } }
   ]
 }

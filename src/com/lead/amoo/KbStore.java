@@ -63,28 +63,14 @@ final class KbStore {
     }
 
     private static String runSu(String cmd) throws Exception {
-        Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        InputStream in = p.getInputStream();
-        int n;
-        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-        in.close();
-        p.waitFor();
-        return new String(bo.toByteArray(), "UTF-8");
+        SuExec.Result r = SuExec.run(cmd, 12000L);
+        return r.output == null ? "" : r.output;
     }
 
     private static int runSuCode(String cmd, StringBuilder outBuf) throws Exception {
-        Process p = new ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start();
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        InputStream in = p.getInputStream();
-        int n;
-        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-        in.close();
-        int code = p.waitFor();
-        if (outBuf != null) outBuf.append(new String(bo.toByteArray(), "UTF-8"));
-        return code;
+        SuExec.Result r = SuExec.run(cmd, 12000L);
+        if (outBuf != null && r.output != null) outBuf.append(r.output);
+        return r.timedOut ? -1 : r.code;
     }
 
     /** 直接或通过 su 读取 UTF-8 文本；文件不存在返回 null。 */
@@ -132,22 +118,10 @@ final class KbStore {
         } catch (Throwable ignore) { }
 
         String parentDir = abs.substring(0, abs.lastIndexOf('/'));
-        // Pipe raw bytes through su sh without command-line size limits
-        Process p = new ProcessBuilder("su", "-c",
-                "mkdir -p " + shQuote(parentDir) + " && cat > " + shQuote(abs) + " && chmod 664 " + shQuote(abs))
-                .redirectErrorStream(true).start();
-        java.io.OutputStream os = p.getOutputStream();
-        os.write(data);
-        os.flush();
-        os.close();
-        ByteArrayOutputStream bo = new ByteArrayOutputStream();
-        byte[] buf = new byte[4096];
-        InputStream in = p.getInputStream();
-        int n;
-        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
-        in.close();
-        int code = p.waitFor();
-        if (code != 0) throw new IllegalStateException("su 二进制写入失败(" + code + "): " + new String(bo.toByteArray(), "UTF-8").trim());
+        SuExec.Result r = SuExec.runWithStdin(
+                "mkdir -p " + shQuote(parentDir) + " && cat > " + shQuote(abs) + " && chmod 664 " + shQuote(abs),
+                data, 15000L, 65536);
+        if (r.timedOut || r.code != 0) throw new IllegalStateException("su 二进制写入失败(" + r.code + "): " + r.output.trim());
         return true;
     }
 
@@ -180,15 +154,10 @@ final class KbStore {
             return true;
         }
         // Large text: stream via stdin to avoid ARG_MAX
-        Process p = new ProcessBuilder("su", "-c",
-                "mkdir -p " + shQuote(parentDir) + " && cat " + redir + " " + shQuote(abs) + " && chmod 664 " + shQuote(abs))
-                .redirectErrorStream(true).start();
-        java.io.OutputStream os = p.getOutputStream();
-        os.write(bytes);
-        os.flush();
-        os.close();
-        int code = p.waitFor();
-        if (code != 0) throw new IllegalStateException("su 大文本写入失败(" + code + ")");
+        SuExec.Result r = SuExec.runWithStdin(
+                "mkdir -p " + shQuote(parentDir) + " && cat " + redir + " " + shQuote(abs) + " && chmod 664 " + shQuote(abs),
+                bytes, 15000L, 65536);
+        if (r.timedOut || r.code != 0) throw new IllegalStateException("su 大文本写入失败(" + r.code + ")");
         return true;
     }
 

@@ -24,6 +24,14 @@ public class JSONObject {
         this.map.putAll(((JSONObject) v).map);
     }
 
+    public JSONObject(Map<?, ?> copyFrom) {
+        if (copyFrom != null) {
+            for (Map.Entry<?, ?> e : copyFrom.entrySet()) {
+                if (e.getKey() != null) this.map.put(String.valueOf(e.getKey()), e.getValue());
+            }
+        }
+    }
+
     public JSONObject put(String k, Object v) throws JSONException {
         if (k == null) throw new JSONException("null key");
         if (v == null) map.remove(k);
