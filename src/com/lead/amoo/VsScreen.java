@@ -1010,17 +1010,62 @@ final class VsScreen {
         try {
             File dir = new File(ctx.getCacheDir(), "vscreen");
             if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs failed");
+            pruneVscreenCache(dir, 24);
             File f = new File(dir, "vs-s" + s.slot + "-" + SystemClock.uptimeMillis() + ".png");
             FileOutputStream fos = new FileOutputStream(f);
             bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
             fos.close();
+            boolean blank = isLikelyBlankFrame(bmp);
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath())
                     + "\",\"displayId\":" + s.displayId
+                    + ",\"blankFrame\":" + blank
                     + ",\"screenW\":" + bmp.getWidth() + ",\"screenH\":" + bmp.getHeight()
                     + ",\"imageW\":" + bmp.getWidth() + ",\"imageH\":" + bmp.getHeight()
                     + ",\"scaleX\":1,\"scaleY\":1}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"截图失败: " + esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    private static void pruneVscreenCache(File dir, int keepMax) {
+        try {
+            File[] files = dir.listFiles();
+            if (files == null || files.length <= keepMax) return;
+            java.util.Arrays.sort(files, new java.util.Comparator<File>() {
+                @Override public int compare(File a, File b) {
+                    return Long.compare(b.lastModified(), a.lastModified());
+                }
+            });
+            for (int i = keepMax; i < files.length; i++) {
+                try { files[i].delete(); } catch (Throwable ignore) { }
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    private static boolean isLikelyBlankFrame(Bitmap bmp) {
+        try {
+            if (bmp == null || bmp.isRecycled()) return true;
+            int w = bmp.getWidth(), h = bmp.getHeight();
+            if (w < 16 || h < 16) return true;
+            int first = bmp.getPixel(w / 2, h / 2);
+            int diff = 0;
+            for (int yi = 1; yi <= 8; yi++) {
+                int y = (h * yi) / 9;
+                for (int xi = 1; xi <= 6; xi++) {
+                    int x = (w * xi) / 7;
+                    int px = bmp.getPixel(x, y);
+                    int dr = Math.abs(((px >> 16) & 0xFF) - ((first >> 16) & 0xFF));
+                    int dg = Math.abs(((px >> 8) & 0xFF) - ((first >> 8) & 0xFF));
+                    int db = Math.abs((px & 0xFF) - (first & 0xFF));
+                    if (dr + dg + db > 18) {
+                        diff++;
+                        if (diff >= 3) return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Throwable ignore) {
+            return false;
         }
     }
 

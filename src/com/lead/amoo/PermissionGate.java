@@ -221,29 +221,92 @@ final class PermissionGate {
      * 真机工具执行门禁：返回 null 表示放行；返回非 null JSON 字符串表示拒绝/拦截结果。
      */
     static String checkOrPrompt(Context ctx, String toolName, String argsJson) {
+        return checkOrPrompt(ctx, toolName, argsJson, "", "", "custom_relay");
+    }
+
+    static String checkOrPrompt(Context ctx, String toolName, String argsJson,
+                                String userPrompt, String sessionId, String route) {
         if (ctx == null) return null;
         JSONObject cfg = CfgClient.get(ctx);
         String mode = normalizeMode(Store.str(cfg, Store.K_PERM_MODE, MODE_AUTO_REVIEW));
         String risk = classifyTool(toolName);
         boolean granted = hasValidGrant(mode, risk);
         PolicyResult pr = evaluatePolicy(mode, toolName, argsJson, granted);
+        String effRoute = (route == null || route.trim().isEmpty()) ? "custom_relay" : route.trim();
 
-        if (pr.action == ACT_ALLOW) return null;
+        // 0. 绝对安全硬底线拦截（永不可绕过）
         if (pr.action == ACT_DENY) {
+            String scriptPayload = AiReviewer.extractExecutionScript(toolName, argsJson);
+            AuditStore.recordApproval(ctx, effRoute, sessionId, mode, "hard_block", "",
+                    toolName, pr.risk, scriptPayload, argsJson, userPrompt,
+                    "deny", pr.reason, 0L, 0, 0, 0);
             Log.w(TAG, "DENY tool=" + toolName + " mode=" + mode + " reason=" + pr.reason);
             return "{\"ok\":false,\"denied\":true,\"perm_mode\":\"" + mode
-                    + "\",\"error\":\"权限策略拦截：" + VsScreen.esc(pr.reason) + "\"}";
+                    + "\",\"reviewer\":\"hard_block\",\"error\":\"权限策略拦截：" + VsScreen.esc(pr.reason) + "\"}";
         }
 
+        // 1. 「替我批准」模式下启用「我的 AI 审批」：将完整命令/脚本/参数发给用户的 AI 审核
+        if (!granted && AiReviewer.shouldUseAiReview(mode, cfg, toolName, argsJson, pr)) {
+            AiReviewer.ReviewResult rr = AiReviewer.review(ctx, cfg, toolName, argsJson,
+                    userPrompt, effRoute, sessionId, pr);
+            AuditStore.recordApproval(ctx, effRoute, sessionId, mode, "ai_reviewer", rr.model,
+                    toolName, rr.risk, rr.scriptPayload, argsJson, userPrompt,
+                    rr.decisionName(), rr.reason, rr.durationMs,
+                    rr.promptTokens, rr.completionTokens, rr.totalTokens);
+            if (rr.decision == AiReviewer.DECISION_ALLOW) {
+                Log.i(TAG, "AI_ALLOW tool=" + toolName + " model=" + rr.model + " reason=" + rr.reason);
+                return null;
+            }
+            if (rr.decision == AiReviewer.DECISION_DENY) {
+                Log.w(TAG, "AI_DENY tool=" + toolName + " model=" + rr.model + " reason=" + rr.reason);
+                return "{\"ok\":false,\"denied\":true,\"perm_mode\":\"" + mode
+                        + "\",\"reviewer\":\"ai_reviewer\",\"reviewer_model\":\"" + VsScreen.esc(rr.model)
+                        + "\",\"error\":\"我的 AI 审批已拒绝（" + VsScreen.esc(rr.model) + "）：" + VsScreen.esc(rr.reason) + "\"}";
+            }
+            // DECISION_ASK_USER 或异常降级：附带 AI 审核说明，弹出人工悬浮审批卡
+            String aiNote = (rr.model != null && !rr.model.isEmpty()
+                    ? ("我的 AI 审批（" + rr.model + "）建议人工确认：") : "AI 审批已转人工确认：") + rr.reason;
+            PolicyResult escalated = new PolicyResult(ACT_PROMPT, pr.risk, aiNote);
+            return promptHumanAndAudit(ctx, mode, risk, toolName, argsJson, rr.scriptPayload, userPrompt, sessionId, effRoute, escalated);
+        }
+
+        // 2. 本地策略直接放行（非只读操作也记录规则审批审计）
+        if (pr.action == ACT_ALLOW) {
+            if (!RISK_READ.equals(pr.risk)) {
+                String scriptPayload = (AuditStore.isCommandTool(toolName) || "fs_write".equals(toolName))
+                        ? AiReviewer.extractExecutionScript(toolName, argsJson) : "";
+                AuditStore.recordApproval(ctx, effRoute, sessionId, mode, "local_rule", "",
+                        toolName, pr.risk, scriptPayload, argsJson, userPrompt,
+                        "allow", pr.reason, 0L, 0, 0, 0);
+            }
+            return null;
+        }
+
+        // 3. 需要人工确认
+        String scriptPayload = AiReviewer.extractExecutionScript(toolName, argsJson);
+        return promptHumanAndAudit(ctx, mode, risk, toolName, argsJson, scriptPayload, userPrompt, sessionId, effRoute, pr);
+    }
+
+    private static String promptHumanAndAudit(Context ctx, String mode, String risk, String toolName,
+                                              String argsJson, String scriptPayload, String userPrompt,
+                                              String sessionId, String route, PolicyResult pr) {
         synchronized (PROMPT_SERIAL_LOCK) {
             if (hasValidGrant(mode, risk)) return null;
+            long t0 = SystemClock.uptimeMillis();
             int decision = PermissionDialog.promptUserOverlay(ctx, mode, toolName, argsJson, pr);
+            long dt = SystemClock.uptimeMillis() - t0;
             if (decision == 1) {
+                AuditStore.recordApproval(ctx, route, sessionId, mode, "user_dialog", "",
+                        toolName, pr.risk, scriptPayload, argsJson, userPrompt,
+                        "allow", "用户点击「允许本次」", dt, 0, 0, 0);
                 Log.i(TAG, "ALLOW_ONCE tool=" + toolName);
                 return null;
             }
             if (decision == 2) {
                 SESSION_GRANTS.put(risk, Long.valueOf(SystemClock.uptimeMillis() + SESSION_GRANT_TTL_MS));
+                AuditStore.recordApproval(ctx, route, sessionId, mode, "user_dialog", "",
+                        toolName, pr.risk, scriptPayload, argsJson, userPrompt,
+                        "allow_cat", "用户点击「本类免问」（30分钟有效）", dt, 0, 0, 0);
                 Log.i(TAG, "ALLOW_SESSION risk=" + risk + " tool=" + toolName);
                 return null;
             }
@@ -252,8 +315,11 @@ final class PermissionGate {
                     : (decision == -1
                     ? "等待用户审批超时（60s），已自动拒绝执行"
                     : "用户已拒绝执行 " + toolName + "（当前权限模式：" + modeLabel(mode) + "）");
+            AuditStore.recordApproval(ctx, route, sessionId, mode, "user_dialog", "",
+                    toolName, pr.risk, scriptPayload, argsJson, userPrompt,
+                    "deny", err, dt, 0, 0, 0);
             Log.i(TAG, "USER_DENIED tool=" + toolName + " code=" + decision);
-            return "{\"ok\":false,\"denied\":true,\"perm_mode\":\"" + mode + "\",\"error\":\"" + VsScreen.esc(err) + "\"}";
+            return "{\"ok\":false,\"denied\":true,\"perm_mode\":\"" + mode + "\",\"reviewer\":\"user_dialog\",\"error\":\"" + VsScreen.esc(err) + "\"}";
         }
     }
 
@@ -291,17 +357,18 @@ final class PermissionGate {
 
     static String buildPreviewText(String toolName, String argsJson) {
         JSONObject a = parseArgsQuiet(argsJson);
-        if ("sys_cmd".equals(toolName)) return "$ " + a.optString("cmd", "");
+        if ("sys_cmd".equals(toolName)) return AiReviewer.extractExecutionScript(toolName, argsJson);
+        if ("fs_write".equals(toolName)) return AiReviewer.extractExecutionScript(toolName, argsJson);
         if ("fs_move".equals(toolName) || "fs_copy".equals(toolName)) {
             return "源：" + FsTools.resolvePath(a.optString("from", ""))
                     + "\n至：" + FsTools.resolvePath(a.optString("to", ""));
         }
-        if ("fs_delete".equals(toolName) || "fs_mkdir".equals(toolName) || "fs_write".equals(toolName)) {
+        if ("fs_delete".equals(toolName) || "fs_mkdir".equals(toolName)) {
             return "路径：" + FsTools.resolvePath(a.optString("path", ""));
         }
         if ("vs_open".equals(toolName)) return "应用：" + a.optString("app", a.optString("pkg", ""));
         if ("vs_cmd".equals(toolName)) return "口令：" + a.optString("cmd", "");
         String raw = argsJson == null ? "{}" : argsJson.trim();
-        return toolName + " " + (raw.length() > 260 ? raw.substring(0, 260) + "…" : raw);
+        return toolName + " " + (raw.length() > 360 ? raw.substring(0, 360) + "…" : raw);
     }
 }

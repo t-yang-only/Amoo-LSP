@@ -60,6 +60,49 @@ final class VsBridge {
         }
     }
 
+    static String post(Context ctx, String path, String jsonBody) {
+        Endpoint e = endpoint(ctx);
+        if (e.port <= 0) return "{\"ok\":false,\"error\":\"no endpoint\"}";
+        HttpURLConnection c = null;
+        try {
+            c = (HttpURLConnection) new URL("http://127.0.0.1:" + e.port + path).openConnection();
+            c.setConnectTimeout(1500);
+            c.setReadTimeout(5000);
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setRequestProperty("X-Amoo-Vs", e.token);
+            c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            byte[] bytes = (jsonBody == null ? "{}" : jsonBody).getBytes("UTF-8");
+            java.io.OutputStream os = c.getOutputStream();
+            os.write(bytes);
+            os.flush();
+            os.close();
+            InputStream in = c.getResponseCode() >= 400 ? c.getErrorStream() : c.getInputStream();
+            if (in == null) return "{\"ok\":true}";
+            StringBuilder sb = new StringBuilder();
+            byte[] buf = new byte[2048];
+            int n;
+            while ((n = in.read(buf)) > 0) sb.append(new String(buf, 0, n, "UTF-8"));
+            in.close();
+            return sb.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + String.valueOf(t).replace("\"", "'") + "\"}";
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
+    static void postAsync(final Context ctx, final String path, final String jsonBody) {
+        if (ctx == null) return;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { post(ctx, path, jsonBody); } catch (Throwable ignore) { }
+            }
+        }, "amoo-vs-post");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** One-shot probe at Amoo start: proves Amoo -> provider -> root helper. */
     static void probe(Context ctx) {
         Endpoint e = endpoint(ctx);

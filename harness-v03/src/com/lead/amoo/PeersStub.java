@@ -9,9 +9,14 @@ final class CfgClient {
 }
 
 final class Hook {
+    static Context app() { return null; }
     static JSONObject cfg() { return CfgClient.stubCfg; }
     static void log(String w, Throwable t) { }
     static void event(String m) { }
+}
+
+final class VsBridge {
+    static void postAsync(Context ctx, String path, String jsonBody) { }
 }
 
 final class PermissionDialog {

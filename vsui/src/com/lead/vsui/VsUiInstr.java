@@ -148,17 +148,27 @@ public class VsUiInstr extends Instrumentation {
                 UiAutomation ua = ensureUiAutomation();
                 if (ua == null) return out;
                 List<AccessibilityWindowInfo> wins = windowsForDisplay(ua, display);
-                if (wins == null) return out;
-                for (AccessibilityWindowInfo w : wins) {
-                    if (w == null) continue;
-                    AccessibilityNodeInfo root = w.getRoot();
-                    if (root == null) continue;
-                    try {
-                        walk(root, out, 0, false);
-                    } finally {
-                        try { root.recycle(); } catch (Throwable ignore) { }
+                if (wins != null) {
+                    collectFromWindows(wins, out, true);
+                    // 兜底：部分应用（如微信）或独立虚拟屏上根/容器节点可能误报 isVisibleToUser=false，
+                    // 若首轮仅抓到 <= 2 个节点，则放宽 visible 过滤（仍严格校验屏幕内有效 bounds > 2x2）重新采集。
+                    if (out.length() <= 2) {
+                        JSONArray fallback = new JSONArray();
+                        collectFromWindows(wins, fallback, false);
+                        if (fallback.length() > out.length()) out = fallback;
                     }
-                    if (out.length() >= MAX_NODES) break;
+                }
+                if ((display == 0 || display < 0) && out.length() <= 2) {
+                    AccessibilityNodeInfo activeRoot = ua.getRootInActiveWindow();
+                    if (activeRoot != null) {
+                        try {
+                            JSONArray ar = new JSONArray();
+                            walk(activeRoot, ar, 0, false, false);
+                            if (ar.length() > out.length()) out = ar;
+                        } finally {
+                            try { activeRoot.recycle(); } catch (Throwable ignore) { }
+                        }
+                    }
                 }
             } catch (Throwable t) {
                 mErr = String.valueOf(t);
@@ -166,6 +176,20 @@ public class VsUiInstr extends Instrumentation {
             }
         }
         return out;
+    }
+
+    private void collectFromWindows(List<AccessibilityWindowInfo> wins, JSONArray out, boolean visibleOnly) {
+        for (AccessibilityWindowInfo w : wins) {
+            if (w == null) continue;
+            AccessibilityNodeInfo root = w.getRoot();
+            if (root == null) continue;
+            try {
+                walk(root, out, 0, false, visibleOnly);
+            } finally {
+                try { root.recycle(); } catch (Throwable ignore) { }
+            }
+            if (out.length() >= MAX_NODES) break;
+        }
     }
 
     private JSONArray collectFocused(int display) {
@@ -185,7 +209,7 @@ public class VsUiInstr extends Instrumentation {
                     try {
                         CharSequence pkg = root.getPackageName();
                         if (pkg == null || !pkg.toString().startsWith("com.stepos.ailauncher")) continue;
-                        walk(root, out, 0, false);
+                        walk(root, out, 0, false, true);
                     } finally {
                         try { root.recycle(); } catch (Throwable ignore) { }
                     }
@@ -195,11 +219,10 @@ public class VsUiInstr extends Instrumentation {
         return out;
     }
 
-    private void walk(AccessibilityNodeInfo n, JSONArray out, int depth, boolean ancestorClickable) {
+    private void walk(AccessibilityNodeInfo n, JSONArray out, int depth, boolean ancestorClickable, boolean visibleOnly) {
         if (n == null || depth > MAX_WALK_DEPTH || out.length() >= MAX_NODES) return;
         try {
-            boolean visible = n.isVisibleToUser();
-            if (!visible) return;
+            if (visibleOnly && !n.isVisibleToUser()) return;
             Rect r = new Rect();
             n.getBoundsInScreen(r);
             int bw = r.width();
@@ -246,7 +269,7 @@ public class VsUiInstr extends Instrumentation {
             for (int i = 0; i < c && out.length() < MAX_NODES; i++) {
                 AccessibilityNodeInfo ch = n.getChild(i);
                 if (ch != null) {
-                    try { walk(ch, out, depth + 1, nextAncClick); }
+                    try { walk(ch, out, depth + 1, nextAncClick, visibleOnly); }
                     finally { try { ch.recycle(); } catch (Throwable ignore) { } }
                 }
             }
@@ -269,13 +292,16 @@ public class VsUiInstr extends Instrumentation {
                 AccessibilityNodeInfo[] best = new AccessibilityNodeInfo[1];
                 int[] bestScore = new int[]{Integer.MIN_VALUE};
                 Rect[] bestRect = new Rect[1];
-                for (AccessibilityWindowInfo w : wins) {
-                    if (w == null) continue;
-                    AccessibilityNodeInfo root = w.getRoot();
-                    if (root == null) continue;
-                    findClickCandidate(root, x, y, text == null ? "" : text.trim(), 0, best, bestScore, bestRect);
-                    if (root != best[0]) {
-                        try { root.recycle(); } catch (Throwable ignore) { }
+                for (int pass = 0; pass < 2 && best[0] == null; pass++) {
+                    boolean visOnly = (pass == 0);
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w == null) continue;
+                        AccessibilityNodeInfo root = w.getRoot();
+                        if (root == null) continue;
+                        findClickCandidate(root, x, y, text == null ? "" : text.trim(), 0, visOnly, best, bestScore, bestRect);
+                        if (root != best[0]) {
+                            try { root.recycle(); } catch (Throwable ignore) { }
+                        }
                     }
                 }
                 if (best[0] == null) {
@@ -317,8 +343,9 @@ public class VsUiInstr extends Instrumentation {
     }
 
     private void findClickCandidate(AccessibilityNodeInfo n, int x, int y, String wantText, int depth,
+                                    boolean visibleOnly,
                                     AccessibilityNodeInfo[] best, int[] bestScore, Rect[] bestRect) {
-        if (n == null || depth > MAX_WALK_DEPTH || !n.isVisibleToUser()) return;
+        if (n == null || depth > MAX_WALK_DEPTH || (visibleOnly && !n.isVisibleToUser())) return;
         Rect r = new Rect();
         n.getBoundsInScreen(r);
         if (r.width() <= 2 || r.height() <= 2 || r.right <= 0 || r.bottom <= 0) return;
@@ -352,7 +379,7 @@ public class VsUiInstr extends Instrumentation {
         for (int i = 0; i < c; i++) {
             AccessibilityNodeInfo ch = n.getChild(i);
             if (ch != null) {
-                try { findClickCandidate(ch, x, y, wantText, depth + 1, best, bestScore, bestRect); }
+                try { findClickCandidate(ch, x, y, wantText, depth + 1, visibleOnly, best, bestScore, bestRect); }
                 finally { try { ch.recycle(); } catch (Throwable ignore) { } }
             }
         }

@@ -31,6 +31,10 @@
             </intent-filter>
         </activity>
 
+        <activity android:name="com.lead.amoo.AuditActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
         <service android:name=".VsService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Local virtual display control plane and AI assistant bridge" />

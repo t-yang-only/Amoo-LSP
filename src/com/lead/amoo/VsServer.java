@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.OutputStream;
@@ -268,10 +269,25 @@ final class VsServer {
             }
             String toolNm = name == null ? "" : name.trim();
             boolean compact = argBool(p, jb, "compact", false);
-            String rawOut = ChatRelay.execTool(ctx, toolNm, argsStr,
-                    arg(p, jb, "user_prompt"), arg(p, jb, "session_id"));
-            return compact ? formatCompactToolResponse(toolNm, argsStr, rawOut) : rawOut;
+            String uPrompt = arg(p, jb, "user_prompt");
+            String sid = arg(p, jb, "session_id");
+            String routeTag = arg(p, jb, "route");
+            if (uPrompt == null || uPrompt.trim().isEmpty()) uPrompt = AuditStore.lastOfficialPrompt();
+            if (sid == null || sid.trim().isEmpty()) sid = AuditStore.lastOfficialSessionId();
+            if (routeTag == null || routeTag.trim().isEmpty()) routeTag = "official_auto";
+            String rawOut = ChatRelay.execTool(ctx, toolNm, argsStr, uPrompt, sid, routeTag);
+            return compact ? formatCompactToolResponse(ctx, toolNm, argsStr, rawOut, routeTag, sid) : rawOut;
         }
+
+        // ---- 行为统计 / Token 统计 / 命令统计 / 详细溯源日志 API ----
+        if ("/vs/audit/summary".equals(path)) return AuditStore.summaryJson(ctx);
+        if ("/vs/audit/logs".equals(path)) {
+            return AuditStore.queryLogsJson(ctx, arg(p, jb, "type"), arg(p, jb, "q"),
+                    arg(p, jb, "date"), argInt(p, jb, "limit", 80));
+        }
+        if ("/vs/audit/event".equals(path)) return AuditStore.recordExternalEvent(ctx, jb);
+        if ("/vs/audit/export".equals(path)) return AuditStore.exportToStorage(ctx);
+        if ("/vs/audit/clear".equals(path)) return AuditStore.clearAll(ctx);
 
         // ---- Direct Local Filesystem & System CLI Tools (Zero Virtual Display!) ----
         if ("/vs/fs/list".equals(path)) return FsTools.list(arg(p, jb, "path"), argBool(p, jb, "recursive", false), argInt(p, jb, "max_depth", 2), argInt(p, jb, "limit", 120));
@@ -459,29 +475,39 @@ final class VsServer {
 
     /**
      * Post-processes /vs/tool responses when compact=true (used by official auto stepclaw.exec bridge):
-     * compacts raw accessibility node dumps and attaches fresh screen.nodes snapshots after UI actions
-     * so cloud official auto can navigate and click accurately in minimal round-trips.
+     * runs synchronous dual-channel Accessibility + Vision recognition on vs_see (and auto-falls back
+     * to Vision when Accessibility nodes are sparse/empty on apps like WeChat/WebView/Flutter).
      */
-    private static String formatCompactToolResponse(String toolName, String argsJson, String rawOut) {
+    private static String formatCompactToolResponse(Context ctx, String toolName, String argsJson,
+                                                    String rawOut, String route, String sessionId) {
         if (rawOut == null || rawOut.isEmpty()) return rawOut;
         try {
             int slot = 0;
+            String question = "";
             try {
                 if (argsJson != null && argsJson.trim().startsWith("{")) {
                     JSONObject a = new JSONObject(argsJson);
                     String sl = a.optString("slot", "").trim();
                     if (!sl.isEmpty()) slot = Integer.parseInt(sl);
+                    question = a.optString("question", "").trim();
                 }
             } catch (Throwable ignore) { }
 
             if ("vs_nodes".equals(toolName)) {
                 int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
                 int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
+                int did = VsScreen.activeDisplay(slot);
                 JSONObject compact = OfficialAutoBridge.compactNodesSummary(rawOut, sw, sh, 90);
                 compact.put("slot", slot > 0 ? slot : VsScreen.activeSlotId());
-                compact.put("displayId", VsScreen.activeDisplay(slot));
+                compact.put("displayId", did);
                 compact.put("screenW", sw);
                 compact.put("screenH", sh);
+                JSONArray ns = compact.optJSONArray("nodes");
+                if ((ns == null || ns.length() <= 4) && did >= 0) {
+                    VisionEye.DualCapture dc = VisionEye.captureDual(ctx, slot, did, sw, sh, question, "", true, route, sessionId);
+                    if (dc.vision != null) compact.put("vision", dc.vision);
+                    if (dc.dualElements != null && dc.dualElements.length() > 0) compact.put("dual_elements", dc.dualElements);
+                }
                 return compact.toString();
             }
 
@@ -508,11 +534,13 @@ final class VsServer {
             if (did >= 0) {
                 int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
                 int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
-                String dump = VsUi.dump(did);
-                int cap = "vs_see".equals(toolName) ? 85 : 70;
-                JSONObject screen = OfficialAutoBridge.compactNodesSummary(dump, sw, sh, cap);
-                screen.put("displayId", did);
-                res.put("screen", screen);
+                boolean alwaysVision = "vs_see".equals(toolName);
+                String existingPath = "vs_see".equals(toolName) ? res.optString("path", "") : "";
+                VisionEye.DualCapture dc = VisionEye.captureDual(ctx, slot, did, sw, sh, question, existingPath, alwaysVision, route, sessionId);
+                if (dc.screen != null) res.put("screen", dc.screen);
+                if (dc.vision != null) res.put("vision", dc.vision);
+                if (dc.dualElements != null && dc.dualElements.length() > 0) res.put("dual_elements", dc.dualElements);
+                res.put("dual_channel", dc.visionRan ? "a11y+vision" : "a11y");
             }
             return res.toString();
         } catch (Throwable ignore) {

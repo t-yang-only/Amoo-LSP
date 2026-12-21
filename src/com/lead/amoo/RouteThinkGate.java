@@ -211,12 +211,23 @@ final class RouteThinkGate {
                         }
                         // Wire-only capability guide injection once per official auto session (never mutates UI bubble)
                         boolean vsOn = Store.bool(cfg, Store.K_VS_SERVER, false);
-                        if (vsOn && p.args[1] != null && fGetContent != null && fCopyDefault != null) {
+                        if (vsOn && p.args[1] != null && fGetContent != null) {
                             String sid = p.args[0] instanceof String ? (String) p.args[0] : "";
-                            if (!OfficialAutoBridge.hasInjectedSession(sid)) {
-                                Object rawObj = fGetContent.invoke(p.args[1]);
-                                if (rawObj instanceof String) {
-                                    String rawText = (String) rawObj;
+                            Object rawObj = fGetContent.invoke(p.args[1]);
+                            if (rawObj instanceof String) {
+                                String rawText = (String) rawObj;
+                                // Report official auto turn to AuditStore + update user_prompt context for AI Reviewer
+                                try {
+                                    JSONObject ev = new JSONObject();
+                                    ev.put("kind", "official_turn");
+                                    ev.put("session_id", sid);
+                                    ev.put("user_prompt", rawText);
+                                    ev.put("thinking", mapped != null ? mapped : level);
+                                    ev.put("prompt_tokens", ChatRelay.estimateTokens(rawText));
+                                    VsBridge.postAsync(Hook.app(), "/vs/audit/event", ev.toString());
+                                } catch (Throwable ignore) { }
+
+                                if (fCopyDefault != null && !OfficialAutoBridge.hasInjectedSession(sid)) {
                                     String aug = OfficialAutoBridge.augmentOfficialMessageContent(rawText, true, false);
                                     if (aug != null && !aug.equals(rawText)) {
                                         // Kotlin Message.copy$default bitmask 253 (0xFD): keep all fields except content (bit 1 = 0)

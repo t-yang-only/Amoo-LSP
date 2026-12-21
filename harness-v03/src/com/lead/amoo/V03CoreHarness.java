@@ -422,6 +422,111 @@ public final class V03CoreHarness {
                 && pyBridge.contains("'compact': True") && !pyBridge.contains("sk-"), "");
         check("official_b64_roundtrip", "aGVsbG8=".equals(OfficialAutoBridge.encodeBase64("hello".getBytes("UTF-8"))), "");
 
+        // ---- 21. AiReviewer (替我批准 -> 我的 AI 审批 + 完整脚本提取与脱敏) ----
+        check("store_ai_review_defaults", !Store.bool(def, Store.K_AI_REVIEW_ON, true)
+                && "high_risk".equals(Store.str(def, Store.K_AI_REVIEW_SCOPE, "")), "");
+        JSONObject aiCfg = Store.defaultsJson();
+        aiCfg.put(Store.K_AI_REVIEW_ON, "true");
+        aiCfg.put(Store.K_BASE_URL, "https://api.example.com/v1");
+        aiCfg.put(Store.K_THIRD_MODEL, "reviewer-mini");
+        AiReviewer.ReviewConfig rc1 = AiReviewer.resolveConfig(aiCfg);
+        check("ai_review_cfg_fallback", rc1.enabled && rc1.isReady() && "reviewer-mini".equals(rc1.model)
+                && "https://api.example.com/v1/chat/completions".equals(AiReviewer.buildCompletionsUrl(rc1.baseUrl)), "");
+        PermissionGate.PolicyResult prSys = PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"ls /storage/emulated/0\"}", false);
+        PermissionGate.PolicyResult prHard = PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"su -c id\"}", false);
+        PermissionGate.PolicyResult prTap = PermissionGate.evaluatePolicy("auto_review", "vs_tap", "{\"text\":\"确认\"}", false);
+        PermissionGate.PolicyResult prShWrite = PermissionGate.evaluatePolicy("auto_review", "fs_write", "{\"path\":\"tmp/run.sh\",\"content\":\"#!/bin/sh\\necho hi\"}", false);
+        check("ai_review_scope_high_risk", AiReviewer.shouldUseAiReview("auto_review", aiCfg, "sys_cmd", "{\"cmd\":\"ls\"}", prSys)
+                && !AiReviewer.shouldUseAiReview("auto_review", aiCfg, "sys_cmd", "{\"cmd\":\"su -c id\"}", prHard)
+                && !AiReviewer.shouldUseAiReview("auto_review", aiCfg, "vs_tap", "{\"text\":\"确认\"}", prTap)
+                && AiReviewer.shouldUseAiReview("auto_review", aiCfg, "fs_write", "{\"path\":\"tmp/run.sh\",\"content\":\"#!/bin/sh\\necho hi\"}", prShWrite), "");
+        aiCfg.put(Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_ALL_MUTATING);
+        check("ai_review_scope_all_mutating", AiReviewer.shouldUseAiReview("auto_review", aiCfg, "vs_tap", "{\"text\":\"确认\"}", prTap)
+                && !AiReviewer.shouldUseAiReview("ask", aiCfg, "vs_tap", "{\"text\":\"确认\"}", prTap), "");
+
+        // Script file body extraction + secret redaction
+        java.io.File scriptTmpDir = new java.io.File(System.getProperty("java.io.tmpdir"), "amoo_script_test_" + System.nanoTime());
+        scriptTmpDir.mkdirs();
+        java.io.File testSh = new java.io.File(scriptTmpDir, "job.sh");
+        java.io.FileOutputStream sfos = new java.io.FileOutputStream(testSh);
+        sfos.write("#!/bin/sh\necho cleanup\n# Bearer secretTokenValue123456\n".getBytes("UTF-8"));
+        sfos.close();
+        String extractedScript = AiReviewer.extractExecutionScript("sys_cmd",
+                "{\"cmd\":\"sh " + testSh.getAbsolutePath().replace("\\", "/") + "\"}", scriptTmpDir);
+        check("ai_review_extracts_script_body_and_redacts", extractedScript.contains("[关联脚本文件内容:")
+                && extractedScript.contains("echo cleanup")
+                && extractedScript.contains("Bearer ***")
+                && !extractedScript.contains("secretTokenValue123456"), extractedScript);
+        testSh.delete();
+        scriptTmpDir.delete();
+
+        AiReviewer.ReviewResult rrAllow = AiReviewer.parseReviewContent("<think>safe check</think>\n```json\n{\"decision\":\"ALLOW\",\"risk\":\"low\",\"reason\":\"只读统计\"}\n```", "m1");
+        AiReviewer.ReviewResult rrDeny = AiReviewer.parseReviewContent("{\"decision\":\"DENY\",\"risk\":\"high\",\"reason\":\"恶意删除\"}", "m1");
+        AiReviewer.ReviewResult rrBad = AiReviewer.parseReviewContent("not json at all", "m1");
+        check("ai_review_parse_verdicts", rrAllow.decision == AiReviewer.DECISION_ALLOW && "只读统计".equals(rrAllow.reason)
+                && rrDeny.decision == AiReviewer.DECISION_DENY && "恶意删除".equals(rrDeny.reason)
+                && rrBad.decision == AiReviewer.DECISION_ASK_USER, "");
+
+        // ---- 22. AuditStore (行为统计 / Token 统计 / 命令统计 / 详细溯源日志 / 导出) ----
+        java.io.File auditTmp = new java.io.File(System.getProperty("java.io.tmpdir"), "amoo_audit_test_" + System.nanoTime());
+        java.io.File exportTmp = new java.io.File(System.getProperty("java.io.tmpdir"), "amoo_export_test_" + System.nanoTime());
+        auditTmp.mkdirs();
+        check("audit_redact_secrets", "key=Bearer *** tok=X-Amoo-Vs: ***".equals(
+                AuditStore.redactSecrets("key=Bearer abcdef1234567890 tok=X-Amoo-Vs: tok987654321")), "");
+        check("audit_cmd_bin_extract", "python3".equals(AuditStore.extractCommandBin("sys_cmd", "FOO=1 /usr/bin/python3 run.py | head -n 5"))
+                && "cmd".equals(AuditStore.toolCategory("sys_cmd"))
+                && "ui".equals(AuditStore.toolCategory("vs_tap")), "");
+        AuditStore.recordTurn(auditTmp, "official_auto", "sid-a1", "official:auto", "查看磁盘空间", "max", true, 1200L, "");
+        AuditStore.recordTokenUsage(auditTmp, "custom_relay", "chat", "sid-a1", "deepseek-pro", 1000, 250, 100, 50, true, 800L);
+        AuditStore.recordTokenUsage(auditTmp, "official_auto", "ai_reviewer", "sid-a1", "reviewer-mini", 400, 60, 0, 0, true, 300L);
+        AuditStore.recordApproval(auditTmp, "official_auto", "sid-a1", "auto_review", "ai_reviewer", "reviewer-mini",
+                "sys_cmd", "low", "[执行命令]\ndf -h /storage/emulated/0", "{\"cmd\":\"df -h /storage/emulated/0\"}",
+                "查看磁盘空间", "allow", "安全只读磁盘查询", 300L, 400, 60, 460);
+        AuditStore.recordAction(auditTmp, "official_auto", "sid-a1", "official:auto",
+                "sys_cmd", "{\"cmd\":\"df -h /storage/emulated/0\"}", "[执行命令]\ndf -h /storage/emulated/0",
+                "查看磁盘空间", true, 0, 45L, "{\"ok\":true,\"output\":\"Filesystem...\"}");
+        AuditStore.recordAction(auditTmp, "official_auto", "sid-a1", "official:auto",
+                "vs_tap", "{\"text\":\"我的\"}", "", "打开微信", true, 0, 120L, "{\"ok\":true}");
+
+        JSONObject sumObj = new JSONObject(AuditStore.summaryJson(auditTmp));
+        check("audit_summary_aggregates", sumObj.optBoolean("ok", false)
+                && sumObj.getJSONObject("behavior").optLong("turns_total") == 1L
+                && sumObj.getJSONObject("behavior").optLong("actions_total") == 2L
+                && sumObj.getJSONObject("behavior").getJSONObject("approvals").optLong("ai_allow") == 1L
+                && sumObj.getJSONObject("tokens").optLong("total_tokens") == 1710L
+                && sumObj.getJSONObject("tokens").optLong("reasoning_tokens") == 100L
+                && sumObj.getJSONObject("tokens").getJSONObject("by_purpose").getJSONObject("ai_reviewer").optLong("total") == 460L
+                && sumObj.getJSONObject("commands").optLong("total") == 1L
+                && sumObj.getJSONObject("commands").optLong("ai_approved") == 1L
+                && sumObj.getJSONObject("commands").getJSONObject("by_bin").optLong("df") == 1L, sumObj.toString());
+
+        JSONObject qAi = new JSONObject(AuditStore.queryLogsJson(auditTmp, "ai_review", "df -h", "", 10));
+        check("audit_query_filter_ai_review", qAi.optBoolean("ok", false) && qAi.optInt("count") == 1
+                && "安全只读磁盘查询".equals(qAi.getJSONArray("events").getJSONObject(0).optString("reason")), qAi.toString());
+        JSONObject expObj = new JSONObject(AuditStore.exportToStorage(auditTmp, exportTmp));
+        check("audit_export_works", expObj.optBoolean("ok", false) && expObj.optInt("events_exported") >= 5
+                && new java.io.File(expObj.optString("log_path")).isFile(), expObj.toString());
+        AuditStore.clearAll(auditTmp);
+        AuditStore.clearAll(exportTmp);
+        auditTmp.delete();
+        exportTmp.delete();
+
+        // ---- 23. VisionEye (视觉 + 控件同步双方案解析与融合) ----
+        JSONObject visParsed = VisionEye.parseVisionResponse(
+                "<think>check wallet</think>\n```json\n{\"page\":\"微信首页\",\"blank\":false,\"summary\":\"底部有微信/通讯录/发现/我四个标签\",\"texts\":[\"微信\",\"我\"],\"elements\":[{\"t\":\"我\",\"d\":\"tab\",\"fx\":88,\"fy\":96},{\"t\":\"服务\",\"d\":\"item\",\"fx\":0.50,\"fy\":0.32}]}\n```",
+                "vision-pro", 450L);
+        check("vision_parse_and_norm_pct", visParsed.optBoolean("ok", false)
+                && "微信首页".equals(visParsed.optString("page"))
+                && visParsed.getJSONArray("elements").length() == 2
+                && Math.abs(visParsed.getJSONArray("elements").getJSONObject(0).optDouble("fx", 0.0) - 0.88) < 0.01, visParsed.toString());
+        JSONArray a11yMock = new JSONArray("[{\"t\":\"我\",\"c\":1,\"fx\":0.875,\"fy\":0.958},{\"t\":\"搜索\",\"c\":1,\"fx\":0.82,\"fy\":0.06}]");
+        JSONArray fused = VisionEye.fuseDualChannels(a11yMock, visParsed.getJSONArray("elements"), 20);
+        check("vision_dual_channel_fusion", fused.length() == 3
+                && "both".equals(fused.getJSONObject(0).optString("src"))
+                && "a11y".equals(fused.getJSONObject(1).optString("src"))
+                && "vision".equals(fused.getJSONObject(2).optString("src"))
+                && "服务".equals(fused.getJSONObject(2).optString("t")), fused.toString());
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

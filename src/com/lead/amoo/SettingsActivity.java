@@ -3,6 +3,7 @@ package com.lead.amoo;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -55,6 +56,13 @@ public class SettingsActivity extends Activity {
     private TextView officialToggleBtn;
     private LinearLayout imgFieldsBox;
     private LinearLayout searchFieldsBox;
+
+    private TextView aiReviewBadge;
+    private LinearLayout aiReviewFieldsBox;
+    private TextView aiScopeHighBtn;
+    private TextView aiScopeAllBtn;
+    private TextView auditSummaryLine;
+    private TextView auditSubLine;
 
     private TextView labCountBadge;
     private ImageView labChevron;
@@ -135,6 +143,8 @@ public class SettingsActivity extends Activity {
         buildHeader(root);
         buildStatusStrip(root);
         buildModelCard(root);
+        buildAuditDashboardCard(root);
+        buildAiReviewCard(root, cfg);
         buildContextCard(root, cfg);
         buildMediaAndSearchCard(root, cfg);
         buildAuditCard(root, cfg);
@@ -327,6 +337,137 @@ public class SettingsActivity extends Activity {
         card.addView(tile, new LinearLayout.LayoutParams(MATCH, WRAP));
         addNote(card, "点按打开底部面板，快速切换模型、推理强度、权限控制（请求批准/接受编辑/替我批准/完全访问）与上下文上限。");
         root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 1a: Audit Stats & Traceability
+
+    private void buildAuditDashboardCard(LinearLayout root) {
+        LinearLayout card = card();
+        addSectionHeader(card, "行为、Token 与命令统计", null);
+
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.HORIZONTAL);
+        tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setBackground(UiStyle.rippleRounded(this, UiStyle.BG_CARD_ALT, 16, UiStyle.STROKE_CONTROL, 1f));
+        tile.setPadding(dp(16), dp(13), dp(14), dp(13));
+        tile.setClickable(true);
+        UiStyle.applyPressScale(tile);
+        tile.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new Intent(SettingsActivity.this, AuditActivity.class));
+            }
+        });
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+
+        auditSummaryLine = new TextView(this);
+        auditSummaryLine.setText("今日 0 tokens · 行为 0 · 命令 0");
+        auditSummaryLine.setTextColor(UiStyle.TEXT_PRIMARY);
+        auditSummaryLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        auditSummaryLine.setTypeface(UiStyle.medium());
+        left.addView(auditSummaryLine);
+
+        auditSubLine = new TextView(this);
+        auditSubLine.setText("点按查看累计 Token、高频命令、AI 审批记录与详细溯源日志");
+        auditSubLine.setTextColor(UiStyle.TEXT_MUTED);
+        auditSubLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        slp.topMargin = dp(3);
+        left.addView(auditSubLine, slp);
+        tile.addView(left, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        ImageView chev = new ImageView(this);
+        chev.setImageDrawable(UiStyle.icon(this, UiStyle.ICON_CHEVRON_RIGHT, UiStyle.TEXT_SECONDARY, 16));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        clp.leftMargin = dp(8);
+        tile.addView(chev, clp);
+
+        card.addView(tile, new LinearLayout.LayoutParams(MATCH, WRAP));
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 1a2: AI Reviewer (替我批准 -> 我的 AI 审批)
+
+    private void buildAiReviewCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        aiReviewBadge = UiStyle.pillBadge(this, "本地规则", UiStyle.TEXT_SECONDARY, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD);
+        addSectionHeader(card, "替我批准 · 我的 AI 审批", aiReviewBadge);
+
+        addSwitchRow(card, "使用我的 AI 审批请求（支持 AI 只审批）",
+                "开启后，「替我批准」会把待执行的完整命令、脚本正文、工具参数与用户意图发给你的自定义 AI 审核（官方 auto 对话时也可仅让你的 AI 担任审批官）",
+                Store.K_AI_REVIEW_ON, false, new Runnable() {
+                    @Override public void run() { updateAiReviewVisibility(); refreshStatus(); }
+                });
+
+        aiReviewFieldsBox = new LinearLayout(this);
+        aiReviewFieldsBox.setOrientation(LinearLayout.VERTICAL);
+
+        TextView scopeCap = new TextView(this);
+        scopeCap.setText("AI 审批范围");
+        scopeCap.setTextColor(UiStyle.TEXT_SECONDARY);
+        scopeCap.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        scopeCap.setTypeface(UiStyle.medium());
+        LinearLayout.LayoutParams sclp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        sclp.topMargin = dp(10);
+        aiReviewFieldsBox.addView(scopeCap, sclp);
+
+        LinearLayout scopeRow = new LinearLayout(this);
+        scopeRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        srlp.topMargin = dp(6);
+
+        aiScopeHighBtn = new TextView(this);
+        aiScopeHighBtn.setText("高风险命令与脚本");
+        aiScopeHighBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        aiScopeHighBtn.setTypeface(UiStyle.medium());
+        aiScopeHighBtn.setGravity(Gravity.CENTER);
+        aiScopeHighBtn.setClickable(true);
+        aiScopeHighBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                CfgClient.set(SettingsActivity.this, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_HIGH_RISK);
+                HookBridge.invalidate();
+                refreshStatus();
+            }
+        });
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        shLp.rightMargin = dp(5);
+        scopeRow.addView(aiScopeHighBtn, shLp);
+
+        aiScopeAllBtn = new TextView(this);
+        aiScopeAllBtn.setText("全部非只读操作");
+        aiScopeAllBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        aiScopeAllBtn.setTypeface(UiStyle.medium());
+        aiScopeAllBtn.setGravity(Gravity.CENTER);
+        aiScopeAllBtn.setClickable(true);
+        aiScopeAllBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                CfgClient.set(SettingsActivity.this, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_ALL_MUTATING);
+                HookBridge.invalidate();
+                refreshStatus();
+            }
+        });
+        LinearLayout.LayoutParams saLp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        saLp.leftMargin = dp(5);
+        scopeRow.addView(aiScopeAllBtn, saLp);
+        aiReviewFieldsBox.addView(scopeRow, srlp);
+
+        addField(aiReviewFieldsBox, "审批模型（留空 = 自动复用第三方默认模型）", Store.K_AI_REVIEW_MODEL,
+                "如 deepseek-pro / gpt-4o-mini（留空自动复用）", 0, false);
+        addField(aiReviewFieldsBox, "独立审批 API Base URL（可选，留空复用第三方 API）", Store.K_AI_REVIEW_BASE,
+                "留空=复用下方第三方 API", 0, false);
+        addField(aiReviewFieldsBox, "独立审批 API Key（可选，留空复用第三方 API）", Store.K_AI_REVIEW_KEY,
+                "留空=复用下方第三方 API Key", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+
+        addNote(aiReviewFieldsBox, "AI 判定 ALLOW 自动放行、DENY 直接拦截、ASK_USER 或接口超时自动降级弹出人工悬浮审批卡（并附 AI 审核理由），全过程记入溯源日志。");
+        card.addView(aiReviewFieldsBox, new LinearLayout.LayoutParams(MATCH, WRAP));
+        root.addView(card);
+    }
+
+    private void updateAiReviewVisibility() {
+        JSONObject c = CfgClient.get(this);
+        boolean on = Store.bool(c, Store.K_AI_REVIEW_ON, false);
+        if (aiReviewFieldsBox != null) aiReviewFieldsBox.setVisibility(on ? View.VISIBLE : View.GONE);
     }
 
     // ---------------------------------------------------------------- Card 1b: Context & Compaction
@@ -624,6 +765,7 @@ public class SettingsActivity extends Activity {
             }
             syncing = false;
             updateMediaVisibility();
+            updateAiReviewVisibility();
             refreshStatus();
         } catch (Throwable ignore) {
             syncing = false;
@@ -643,7 +785,7 @@ public class SettingsActivity extends Activity {
             JSONObject c = CfgClient.get(this);
             String m = InputUi.modelLabel(c);
             String lv = InputUi.levelLabel(c);
-            if (modelNameView != null) modelNameView.setText("auto".equals(m) ? "自动跟随（官方）" : m);
+            if (modelNameView != null) modelNameView.setText("auto".equals(m) ? "官方 auto" : m);
             if (levelBadgeView != null) {
                 boolean isMax = "Max".equals(lv);
                 boolean active = !"即时".equals(lv);
@@ -656,12 +798,46 @@ public class SettingsActivity extends Activity {
 
             if (permBadgeView != null) {
                 String pm = PermissionGate.normalizeMode(Store.str(c, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW));
-                permBadgeView.setText(PermissionGate.modeLabel(pm));
+                boolean aiRev = PermissionGate.MODE_AUTO_REVIEW.equals(pm) && Store.bool(c, Store.K_AI_REVIEW_ON, false);
+                permBadgeView.setText(aiRev ? "替我批准 · AI" : PermissionGate.modeLabel(pm));
                 int col = PermissionGate.MODE_ASK.equals(pm) ? 0xFFFFB74D
                         : (PermissionGate.MODE_ACCEPT_EDITS.equals(pm) ? 0xFF64B5F6
                         : (PermissionGate.MODE_FULL_ACCESS.equals(pm) ? 0xFFFF6B6B : UiStyle.ACCENT_TEXT));
                 permBadgeView.setTextColor(col);
                 permBadgeView.setBackground(UiStyle.rounded(this, UiStyle.BG_INPUT, 99, UiStyle.STROKE_CARD, 0.8f));
+            }
+
+            if (aiReviewBadge != null) {
+                boolean aiOn = Store.bool(c, Store.K_AI_REVIEW_ON, false);
+                AiReviewer.ReviewConfig rc = AiReviewer.resolveConfig(c);
+                aiReviewBadge.setText(aiOn ? (rc.isReady() ? ("AI 审批 · " + rc.model) : "AI 未配接口") : "本地规则");
+                aiReviewBadge.setTextColor(aiOn ? (rc.isReady() ? UiStyle.SUCCESS : 0xFFFFB74D) : UiStyle.TEXT_SECONDARY);
+                aiReviewBadge.setBackground(UiStyle.rounded(this,
+                        aiOn ? (rc.isReady() ? UiStyle.SUCCESS_SOFT : 0x26FFB74D) : UiStyle.BG_CARD_ALT, 99,
+                        aiOn ? (rc.isReady() ? UiStyle.SUCCESS_STROKE : 0x55FFB74D) : UiStyle.STROKE_CARD, 0.8f));
+            }
+            if (aiScopeHighBtn != null && aiScopeAllBtn != null) {
+                boolean allScope = AiReviewer.SCOPE_ALL_MUTATING.equals(
+                        AiReviewer.normalizeScope(Store.str(c, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_HIGH_RISK)));
+                styleScopeChip(aiScopeHighBtn, !allScope);
+                styleScopeChip(aiScopeAllBtn, allScope);
+            }
+            if (auditSummaryLine != null && auditSubLine != null) {
+                try {
+                    JSONObject sum = new JSONObject(AuditStore.summaryJson(this));
+                    JSONObject td = sum.optJSONObject("today");
+                    JSONObject tok = sum.optJSONObject("tokens");
+                    JSONObject beh = sum.optJSONObject("behavior");
+                    JSONObject cmds = sum.optJSONObject("commands");
+                    long tdTok = td != null ? td.optLong("total_tokens", 0) : 0;
+                    long tdAct = td != null ? td.optLong("actions", 0) : 0;
+                    long tdCmd = td != null ? td.optLong("commands", 0) : 0;
+                    long allTok = tok != null ? tok.optLong("total_tokens", 0) : 0;
+                    long allAct = beh != null ? beh.optLong("actions_total", 0) : 0;
+                    long allCmd = cmds != null ? cmds.optLong("total", 0) : 0;
+                    auditSummaryLine.setText("今日 " + tdTok + " tokens · 行为 " + tdAct + " · 命令 " + tdCmd);
+                    auditSubLine.setText("累计 " + allTok + " tokens · 行为 " + allAct + " · 命令 " + allCmd + " · 点按查看详情与溯源日志");
+                } catch (Throwable ignore) { }
             }
 
             boolean routeOn = Store.bool(c, Store.K_CHAT_ROUTE, false);
@@ -721,6 +897,13 @@ public class SettingsActivity extends Activity {
                         labActive > 0 ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD, 0.8f));
             }
         } catch (Throwable ignore) { }
+    }
+
+    private void styleScopeChip(TextView tv, boolean active) {
+        tv.setTextColor(active ? 0xFFFFFFFF : UiStyle.TEXT_SECONDARY);
+        tv.setBackground(UiStyle.rippleRounded(this,
+                active ? UiStyle.BG_GLASS_ACTIVE : 0x0CFFFFFF, 12,
+                active ? 0x33FFFFFF : UiStyle.STROKE_CARD, 0.8f));
     }
 
     private void setStatusChip(TextView tv, String text, int color) {

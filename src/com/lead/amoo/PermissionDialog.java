@@ -107,9 +107,9 @@ final class PermissionDialog {
                     TextView box = new TextView(appCtx);
                     box.setText(preview);
                     box.setTextColor(0xFFEAECEF);
-                    box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                    box.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
                     box.setTypeface(Typeface.MONOSPACE);
-                    box.setMaxLines(6);
+                    box.setMaxLines(12);
                     box.setEllipsize(TextUtils.TruncateAt.END);
                     box.setBackground(UiStyle.rounded(appCtx, 0xFF101114, 14, 0x1EFFFFFF, 0.8f));
                     int bp = UiStyle.dp(appCtx, 12);

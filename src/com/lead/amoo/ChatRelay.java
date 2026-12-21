@@ -77,6 +77,8 @@ final class ChatRelay {
     private static final ThreadLocal<Integer> TL_DEFAULT_SLOT = new ThreadLocal<Integer>();
     private static final ThreadLocal<String> TL_USER_PROMPT = new ThreadLocal<String>();
     private static final ThreadLocal<String> TL_SESSION_ID = new ThreadLocal<String>();
+    private static final ThreadLocal<String> TL_ROUTE = new ThreadLocal<String>();
+    private static final ThreadLocal<String> TL_MODEL = new ThreadLocal<String>();
     private static final Map<String, Integer> RUNTIME_MODEL_MAX_CTX = new ConcurrentHashMap<String, Integer>();
     private static final Pattern CTX_LIMIT_PAT = Pattern.compile("(?:maximum context length(?:\\s+is)?\\s*[:=]?\\s*|context_length_exceeded[^0-9]{0,40}|max[^0-9]{0,24}tokens?[^0-9]{0,12})(\\d{4,7})", Pattern.CASE_INSENSITIVE);
 
@@ -98,6 +100,9 @@ final class ChatRelay {
     /** 供 TaskPushEngine 在熄屏无头模式下直接驱动完整 AI 智能体工具循环（绑定独立虚屏槽位）。 */
     static String runHeadlessTask(Context ctx, String taskId, int slot, String prompt) throws Exception {
         TL_DEFAULT_SLOT.set(Integer.valueOf(slot));
+        TL_ROUTE.set("headless");
+        long t0 = SystemClock.uptimeMillis();
+        String cid = "agent:task:" + taskId;
         try {
             DeltaSink silent = new DeltaSink() {
                 @Override public void delta(String part) { }
@@ -106,13 +111,18 @@ final class ChatRelay {
                     Log.i(TAG, "headless[" + taskId + "] " + displayName + " -> " + cut(result, 120));
                 }
             };
-            String cid = "agent:task:" + taskId;
             UserTurn ut = new UserTurn();
             ut.plainText = prompt == null ? "" : prompt;
             ut.displayText = ut.plainText;
-            return agentStream(ctx, cid, ut, silent);
+            String ans = agentStream(ctx, cid, ut, silent);
+            AuditStore.recordTurn(ctx, "headless", cid, TL_MODEL.get(), ut.plainText, "", true, SystemClock.uptimeMillis() - t0, "");
+            return ans;
+        } catch (Exception e) {
+            AuditStore.recordTurn(ctx, "headless", cid, TL_MODEL.get(), prompt, "", false, SystemClock.uptimeMillis() - t0, String.valueOf(e));
+            throw e;
         } finally {
             TL_DEFAULT_SLOT.remove();
+            TL_ROUTE.remove();
         }
     }
 
@@ -494,13 +504,23 @@ final class ChatRelay {
         };
 
         String answer = "";
+        long turnStartMs = SystemClock.uptimeMillis();
+        boolean isSlash = userTurn.imageDataUrls.isEmpty() && isDirectCommand(userTurn.plainText);
+        boolean turnOk = true;
+        String turnErr = "";
         try {
-            if (userTurn.imageDataUrls.isEmpty() && isDirectCommand(userTurn.plainText)) {
+            if (isSlash) {
+                TL_ROUTE.set("slash_cmd");
+                TL_USER_PROMPT.set(userTurn.plainText == null ? "" : userTurn.plainText);
+                TL_SESSION_ID.set(cid);
                 answer = tryDirectCommand(ctx, userTurn.plainText, sink);
             } else {
+                TL_ROUTE.set("custom_relay");
                 answer = agentStream(ctx, cid, userTurn, sink);
             }
         } catch (Throwable t) {
+            turnOk = false;
+            turnErr = String.valueOf(t);
             Log.w(TAG, "agent err: " + t, t);
             if (t instanceof SocketTimeoutException) {
                 answer = "（上游接口响应超时，已自动重试 " + UPSTREAM_MAX_ATTEMPTS + " 次仍未响应，请稍后重试或切换其他模型）";
@@ -510,6 +530,17 @@ final class ChatRelay {
         } finally {
             streamActive.set(false);
             try { keepAlive.interrupt(); } catch (Throwable ignore) { }
+            try {
+                JSONObject cNow = CfgClient.get(ctx);
+                String mUsed = isSlash ? "local:slash" : Store.str(cNow, Store.K_MODEL, Store.str(cNow, Store.K_THIRD_MODEL, ""));
+                AuditStore.recordTurn(ctx, isSlash ? "slash_cmd" : "custom_relay", cid, mUsed,
+                        userTurn.plainText, Store.str(cNow, Store.K_THINK, "follow"),
+                        turnOk, SystemClock.uptimeMillis() - turnStartMs, turnErr);
+            } catch (Throwable ignore) { }
+            TL_ROUTE.remove();
+            TL_USER_PROMPT.remove();
+            TL_SESSION_ID.remove();
+            TL_MODEL.remove();
         }
 
         if (emitted.length() == 0 && answer != null && !answer.isEmpty()) sink.delta(answer);
@@ -766,7 +797,7 @@ final class ChatRelay {
         }
         if (toFold == null || toFold.isEmpty()) return;
 
-        String newSummary = summarizeTurnsUpstream(url, key, model, prevSummary, toFold);
+        String newSummary = summarizeTurnsUpstream(ctx, cid, url, key, model, prevSummary, toFold);
         synchronized (LOCK) {
             if (session.messages.size() > KEEP_RECENT_TURNS) {
                 int removeCount = Math.min(toFold.size(), session.messages.size() - KEEP_RECENT_TURNS);
@@ -784,7 +815,7 @@ final class ChatRelay {
         }
     }
 
-    private static String summarizeTurnsUpstream(String url, String key, String model, String prevSummary, List<JSONObject> turns) {
+    private static String summarizeTurnsUpstream(Context ctx, String cid, String url, String key, String model, String prevSummary, List<JSONObject> turns) {
         StringBuilder transcript = new StringBuilder();
         if (prevSummary != null && !prevSummary.trim().isEmpty()) {
             transcript.append("【已有历史摘要】\n").append(prevSummary.trim()).append("\n\n");
@@ -797,6 +828,7 @@ final class ChatRelay {
         }
         String fallback = deterministicSummary(prevSummary, turns);
         HttpURLConnection conn = null;
+        long t0 = SystemClock.uptimeMillis();
         try {
             JSONArray msgs = new JSONArray();
             msgs.put(msg("system", "你是上下文压缩器。请把给定对话压缩成精炼中文结构化摘要（不超过 500 字），严格保留："
@@ -823,10 +855,23 @@ final class ChatRelay {
             if (code >= 200 && code < 300) {
                 JSONObject resp = new JSONObject(readAll(conn.getInputStream()));
                 JSONArray ch = resp.optJSONArray("choices");
+                String s = "";
                 if (ch != null && ch.length() > 0) {
-                    String s = ch.getJSONObject(0).getJSONObject("message").optString("content", "").trim();
-                    if (!s.isEmpty()) return cut(s, 2200);
+                    s = ch.getJSONObject(0).getJSONObject("message").optString("content", "").trim();
                 }
+                JSONObject usage = resp.optJSONObject("usage");
+                int pTok = usage != null ? usage.optInt("prompt_tokens", 0) : 0;
+                int cTok = usage != null ? usage.optInt("completion_tokens", 0) : 0;
+                int rTok = (usage != null && usage.optJSONObject("completion_tokens_details") != null)
+                        ? usage.optJSONObject("completion_tokens_details").optInt("reasoning_tokens", 0) : 0;
+                boolean exact = pTok > 0 || cTok > 0;
+                if (!exact) {
+                    pTok = estimateTokens(transcript.toString());
+                    cTok = estimateTokens(s);
+                }
+                AuditStore.recordTokenUsage(ctx, "custom_relay", "compaction", cid, model,
+                        pTok, cTok, rTok, 0, exact, SystemClock.uptimeMillis() - t0);
+                if (!s.isEmpty()) return cut(s, 2200);
             }
         } catch (Throwable t) {
             Log.w(TAG, "summarizeTurnsUpstream fallback: " + t);
@@ -1044,11 +1089,15 @@ final class ChatRelay {
         int sameSigStreak = 0;
         int[] reasoningDowngrade = new int[]{0};
         boolean[] visionDisabled = new boolean[]{false};
+        boolean[] streamOptionsDisabled = new boolean[]{false};
         boolean[] hadPriorReasoning = new boolean[]{false};
         int stepNo = 0;
 
         TL_USER_PROMPT.set(userTurn.plainText == null ? "" : userTurn.plainText);
         TL_SESSION_ID.set(cid == null ? "" : cid);
+        TL_MODEL.set(model);
+        String effRoute = TL_ROUTE.get();
+        if (effRoute == null || effRoute.isEmpty()) effRoute = "custom_relay";
         try {
             for (int round = 0; round < maxRounds; round++) {
                 ctxBudget = effectiveCtxBudget(c, model);
@@ -1065,8 +1114,9 @@ final class ChatRelay {
                 StringBuilder content = new StringBuilder();
                 Map<Integer, String[]> calls = new HashMap<Integer, String[]>();
                 String httpErr = streamUpstreamWithRetry(
+                        ctx, effRoute, cid,
                         url, key, model, reqBody, messages, ctxBudget, compressOn,
-                        thinkLevel, reasoningDowngrade, visionDisabled,
+                        thinkLevel, reasoningDowngrade, visionDisabled, streamOptionsDisabled,
                         allowReasoning, true, hadPriorReasoning,
                         content, calls, sink, round);
                 if (httpErr != null) {
@@ -1130,7 +1180,22 @@ final class ChatRelay {
                     String activeApp = (slotObj != null && slotObj.lastPkg != null) ? slotObj.lastPkg : "";
 
                     String stepTitle = buildStepDisplayName(stepNo, name, args);
-                    String detailedToolJson = buildDetailedStepPayload(stepNo, name, stepTitle, args, rawOut, effSlot, effDisp, activeApp, elapsedMs);
+                    // 视觉 + 控件同步双方案：vs_see 时同步附带精简控件树；vs_nodes 节点极少（如微信/WebView）时自动同步补发带标尺截图！
+                    String effectiveRawOut = rawOut;
+                    if ("vs_see".equals(name) && effDisp >= 0) {
+                        try {
+                            JSONObject ro = new JSONObject(rawOut);
+                            if (ro.optBoolean("ok", false)) {
+                                String dump = VsUi.dump(effDisp);
+                                JSONObject compactNodes = OfficialAutoBridge.compactNodesSummary(
+                                        dump, ro.optInt("screenW", 1200), ro.optInt("screenH", 2670), 75);
+                                ro.put("screen", compactNodes);
+                                ro.put("dual_channel", "a11y+vision");
+                                effectiveRawOut = ro.toString();
+                            }
+                        } catch (Throwable ignore) { }
+                    }
+                    String detailedToolJson = buildDetailedStepPayload(stepNo, name, stepTitle, args, effectiveRawOut, effSlot, effDisp, activeApp, elapsedMs);
                     Log.i(TAG, "step#" + stepNo + " " + name + " " + cut(args, 90) + " (" + elapsedMs + "ms) -> " + cut(rawOut, 140));
 
                     try {
@@ -1144,9 +1209,18 @@ final class ChatRelay {
                     messages.put(tm);
 
                     // Attach real screenshot image (with 0.1~0.9 normalized coordinate grid ruler) for visual recognition!
-                    if ("vs_see".equals(name) && !visionDisabled[0]) {
+                    boolean attachShotForSparseNodes = false;
+                    if ("vs_nodes".equals(name) && !visionDisabled[0] && effDisp >= 0) {
                         try {
-                            JSONObject ro = new JSONObject(rawOut);
+                            JSONObject no = new JSONObject(rawOut);
+                            JSONArray na = no.optJSONArray("nodes");
+                            if (na == null || na.length() <= 4) attachShotForSparseNodes = true;
+                        } catch (Throwable ignore) { }
+                    }
+                    if (("vs_see".equals(name) || attachShotForSparseNodes) && !visionDisabled[0]) {
+                        try {
+                            String shotJson = "vs_see".equals(name) ? rawOut : VsScreen.see(ctx, effSlot);
+                            JSONObject ro = new JSONObject(shotJson);
                             if (ro.optBoolean("ok", false)) {
                                 String imgPath = ro.optString("path", "");
                                 String dataUrl = encodeScreenshotAsJpegDataUrl(imgPath, 1080, 86, true);
@@ -1201,8 +1275,9 @@ final class ChatRelay {
                 StringBuilder sum = new StringBuilder();
                 Map<Integer, String[]> ignoredCalls = new HashMap<Integer, String[]>();
                 streamUpstreamWithRetry(
+                        ctx, effRoute, cid,
                         url, key, model, rb, msgs2, ctxBudget, compressOn,
-                        thinkLevel, reasoningDowngrade, visionDisabled,
+                        thinkLevel, reasoningDowngrade, visionDisabled, streamOptionsDisabled,
                         allowReasoning, false, hadPriorReasoning,
                         sum, ignoredCalls, sink, -1);
                 finalAnswer = stripDsmlLeak(sum.toString());
@@ -1249,7 +1324,7 @@ final class ChatRelay {
     }
 
     /** 把本地 PNG/JPG 缩放到不超过 maxWidth（默认 1080px）并编成 data:image/jpeg;base64,...；drawGrid=true 时仅在内存副本叠加 0.1~0.9 坐标标尺。 */
-    private static String encodeScreenshotAsJpegDataUrl(String path, int maxWidth, int quality, boolean drawGrid) {
+    static String encodeScreenshotAsJpegDataUrl(String path, int maxWidth, int quality, boolean drawGrid) {
         if (path == null || path.isEmpty()) return null;
         Bitmap src = null;
         Bitmap scaled = null;
@@ -1475,10 +1550,17 @@ final class ChatRelay {
                 || low.contains("xhigh") || low.contains("thinking");
     }
 
+    private static boolean isStreamOptionsError(String err) {
+        if (err == null || err.isEmpty()) return false;
+        String low = err.toLowerCase(Locale.US);
+        return low.contains("stream_options") || low.contains("include_usage");
+    }
+
     private static String streamUpstreamWithRetry(
+            Context ctx, String route, String sessionId,
             String url, String key, String model, JSONObject reqBody, JSONArray liveMessages,
             int ctxBudget, boolean compressOn,
-            String thinkLevel, int[] reasoningDowngrade, boolean[] visionDisabled,
+            String thinkLevel, int[] reasoningDowngrade, boolean[] visionDisabled, boolean[] streamOptionsDisabled,
             boolean allowReasoning, boolean toolMode, boolean[] hadPriorReasoning,
             StringBuilder content, Map<Integer, String[]> calls,
             DeltaSink sink, int round) throws Exception {
@@ -1491,6 +1573,8 @@ final class ChatRelay {
             StringBuilder pendingContent = new StringBuilder();
             StringBuilder rBuf = new StringBuilder();
             StringBuilder dBuf = new StringBuilder();
+            int totalReasonChars = 0;
+            int[] apiUsage = new int[]{0, 0, 0, 0, 0}; // prompt, comp, reason, cached, exact(0/1)
             long lastRFlush = SystemClock.uptimeMillis();
             long lastDFlush = lastRFlush;
             long t0 = lastRFlush;
@@ -1498,6 +1582,15 @@ final class ChatRelay {
             boolean roundReasonCapped = false;
             final int maxReasonUiChars = (toolMode && round > 0) ? 720 : 2400;
             String sentEffort = applyThinkingParam(reqBody, thinkLevel, reasoningDowngrade[0]);
+            if (streamOptionsDisabled != null && !streamOptionsDisabled[0]) {
+                try {
+                    JSONObject so = new JSONObject();
+                    so.put("include_usage", true);
+                    reqBody.put("stream_options", so);
+                } catch (Throwable ignore) { }
+            } else {
+                reqBody.remove("stream_options");
+            }
             if (attempt == 1 && round == 0) {
                 Log.i(TAG, "upstream model=" + model + " reasoning_effort=" + sentEffort
                         + " estTokens=" + estimateMessagesTokens(liveMessages) + "/" + ctxBudget);
@@ -1557,6 +1650,14 @@ final class ChatRelay {
                         Log.w(TAG, "reasoning_effort rejected HTTP 400, downgrade=" + reasoningDowngrade[0]);
                         continue;
                     }
+                    // 4) stream_options 不兼容降级
+                    if (code == 400 && streamOptionsDisabled != null && !streamOptionsDisabled[0]
+                            && isStreamOptionsError(err) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                        streamOptionsDisabled[0] = true;
+                        reqBody.remove("stream_options");
+                        Log.w(TAG, "stream_options rejected HTTP 400, stripped and retrying");
+                        continue;
+                    }
                     if (isRetryableHttp(code) && attempt < UPSTREAM_MAX_ATTEMPTS) {
                         Log.w(TAG, "upstream HTTP " + code + " round=" + round + " attempt=" + attempt + ", retrying");
                         if (allowReasoning) {
@@ -1578,6 +1679,16 @@ final class ChatRelay {
                     if ("[DONE]".equals(data)) break;
                     JSONObject obj;
                     try { obj = new JSONObject(data); } catch (Throwable ignore) { continue; }
+                    JSONObject uObj = obj.optJSONObject("usage");
+                    if (uObj != null && (uObj.optInt("prompt_tokens", 0) > 0 || uObj.optInt("total_tokens", 0) > 0)) {
+                        apiUsage[0] = uObj.optInt("prompt_tokens", apiUsage[0]);
+                        apiUsage[1] = uObj.optInt("completion_tokens", apiUsage[1]);
+                        JSONObject cdet = uObj.optJSONObject("completion_tokens_details");
+                        if (cdet != null) apiUsage[2] = cdet.optInt("reasoning_tokens", apiUsage[2]);
+                        JSONObject pdet = uObj.optJSONObject("prompt_tokens_details");
+                        if (pdet != null) apiUsage[3] = pdet.optInt("cached_tokens", apiUsage[3]);
+                        apiUsage[4] = 1;
+                    }
                     JSONArray ch = obj.optJSONArray("choices");
                     if (ch == null || ch.length() == 0) continue;
                     JSONObject delta = ch.getJSONObject(0).optJSONObject("delta");
@@ -1586,6 +1697,7 @@ final class ChatRelay {
                     if ((dreason == null || dreason.isEmpty()) && !delta.isNull("reasoning")) {
                         dreason = delta.optString("reasoning", "");
                     }
+                    if (dreason != null && dreason.length() > 0) totalReasonChars += dreason.length();
                     if (allowReasoning && dreason != null && dreason.length() > 0 && calls.isEmpty()) {
                         if (!roundReasonCapped) {
                             if (!emittedReasoning && hadPriorReasoning[0]) rBuf.append("\n\n");
@@ -1695,6 +1807,23 @@ final class ChatRelay {
                     pendingContent.setLength(0);
                 }
                 br.close();
+                try {
+                    long dt = SystemClock.uptimeMillis() - t0;
+                    int pTok = apiUsage[4] == 1 ? apiUsage[0] : estimateMessagesTokens(liveMessages);
+                    int cTok;
+                    if (apiUsage[4] == 1) {
+                        cTok = apiUsage[1];
+                    } else {
+                        StringBuilder tcEst = new StringBuilder();
+                        for (String[] cv : calls.values()) {
+                            tcEst.append(cv[1]).append(cv[2]);
+                        }
+                        cTok = estimateTokens(content.toString()) + estimateTokens(tcEst.toString()) + (totalReasonChars / 2);
+                    }
+                    int rTok = apiUsage[4] == 1 ? apiUsage[2] : (totalReasonChars > 0 ? Math.max(1, totalReasonChars / 2) : 0);
+                    AuditStore.recordTokenUsage(ctx, route, "chat", sessionId, model,
+                            pTok, cTok, rTok, apiUsage[3], apiUsage[4] == 1, dt);
+                } catch (Throwable ignore) { }
                 return null;
             } catch (Throwable t) {
                 lastErr = t;
@@ -2022,7 +2151,8 @@ final class ChatRelay {
 
         JSONObject sep = new JSONObject();
         sep.put("slot", prop("可选：槽位 1..4"));
-        a.put(tool("vs_see", "截图当前界面并附带真实图像供视觉识别（适用于 WebView 表格、图片、按钮坐标定位）", sep, new String[]{}));
+        sep.put("question", prop("可选：视觉重点关注问题（同步视觉+控件双方案识别）"));
+        a.put(tool("vs_see", "视觉+控件同步双方案：同时截取实时画面与读取控件树，解决微信/WebView/自绘页面识别与坐标定位", sep, new String[]{}));
 
         JSONObject np = new JSONObject();
         np.put("slot", prop("可选：槽位 1..4"));
@@ -2515,22 +2645,73 @@ final class ChatRelay {
     }
 
     static String execTool(Context ctx, String name, String argsJson, String userPrompt, String sessionId) {
+        return execTool(ctx, name, argsJson, userPrompt, sessionId, null);
+    }
+
+    static String execTool(Context ctx, String name, String argsJson, String userPrompt, String sessionId, String route) {
         String prevPrompt = TL_USER_PROMPT.get();
         String prevSid = TL_SESSION_ID.get();
+        String prevRoute = TL_ROUTE.get();
         if (userPrompt != null && !userPrompt.isEmpty()) TL_USER_PROMPT.set(userPrompt);
         if (sessionId != null && !sessionId.isEmpty()) TL_SESSION_ID.set(sessionId);
+        if (route != null && !route.isEmpty()) TL_ROUTE.set(route);
         try {
             return execTool(ctx, name, argsJson);
         } finally {
             if (prevPrompt == null) TL_USER_PROMPT.remove(); else TL_USER_PROMPT.set(prevPrompt);
             if (prevSid == null) TL_SESSION_ID.remove(); else TL_SESSION_ID.set(prevSid);
+            if (prevRoute == null) TL_ROUTE.remove(); else TL_ROUTE.set(prevRoute);
         }
     }
 
     static String execTool(Context ctx, String name, String argsJson) {
+        long execT0 = SystemClock.uptimeMillis();
+        String curRoute = TL_ROUTE.get();
+        if (curRoute == null || curRoute.isEmpty()) curRoute = "custom_relay";
+        String curSid = TL_SESSION_ID.get();
+        String curPrompt = TL_USER_PROMPT.get();
+        String curModel = TL_MODEL.get();
+        if (curModel == null || curModel.isEmpty()) {
+            curModel = "official_auto".equals(curRoute) ? "official:auto" : ("slash_cmd".equals(curRoute) ? "local:slash" : "");
+        }
         try {
-            String permDenied = PermissionGate.checkOrPrompt(ctx, name, argsJson);
+            String permDenied = PermissionGate.checkOrPrompt(ctx, name, argsJson, curPrompt, curSid, curRoute);
             if (permDenied != null) return permDenied;
+            String out = execToolBody(ctx, name, argsJson);
+            recordToolExecutionAudit(ctx, curRoute, curSid, curModel, name, argsJson, curPrompt, out,
+                    SystemClock.uptimeMillis() - execT0);
+            return out;
+        } catch (Throwable t) {
+            String errJson = "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            recordToolExecutionAudit(ctx, curRoute, curSid, curModel, name, argsJson, curPrompt, errJson,
+                    SystemClock.uptimeMillis() - execT0);
+            return errJson;
+        }
+    }
+
+    private static void recordToolExecutionAudit(Context ctx, String route, String sid, String model,
+                                                 String name, String argsJson, String userPrompt,
+                                                 String rawOut, long elapsedMs) {
+        try {
+            if (ctx == null) return;
+            boolean ok = true;
+            int exitCode = 0;
+            if (rawOut != null && rawOut.trim().startsWith("{")) {
+                try {
+                    JSONObject jo = new JSONObject(rawOut);
+                    ok = jo.optBoolean("ok", true);
+                    exitCode = jo.optInt("exitCode", jo.optInt("exit", ok ? 0 : 1));
+                } catch (Throwable ignore) { }
+            }
+            String scriptBody = (AuditStore.isCommandTool(name) || "fs_write".equals(name) || "fs_delete".equals(name))
+                    ? AiReviewer.extractExecutionScript(name, argsJson) : "";
+            AuditStore.recordAction(ctx, route, sid, model, name, argsJson, scriptBody, userPrompt,
+                    ok, exitCode, elapsedMs, rawOut);
+        } catch (Throwable ignore) { }
+    }
+
+    private static String execToolBody(Context ctx, String name, String argsJson) throws Exception {
+        try {
             JSONObject a = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
             int slot = parseSlotArg(a);
             // ---- Direct local filesystem & CLI tools ----

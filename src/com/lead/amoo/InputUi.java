@@ -854,13 +854,15 @@ final class InputUi {
             pCap.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             pLeft.addView(pCap);
 
+            boolean aiRevOn = PermissionGate.MODE_AUTO_REVIEW.equals(curPerm)
+                    && Store.bool(c, Store.K_AI_REVIEW_ON, false);
             SpannableStringBuilder pValText = new SpannableStringBuilder();
             pValText.append("● ");
             pValText.setSpan(new ForegroundColorSpan(PERM_DOT_COLORS[permIdx]), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             pValText.setSpan(new RelativeSizeSpan(0.75f), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            pValText.append(PERM_LABELS[permIdx]);
+            pValText.append(aiRevOn ? "替我批准 · AI审批" : PERM_LABELS[permIdx]);
             int descStart = pValText.length();
-            pValText.append("  ").append(PERM_DESCS[permIdx]);
+            pValText.append("  ").append(aiRevOn ? "用你的 AI 审核命令与脚本" : PERM_DESCS[permIdx]);
             pValText.setSpan(new ForegroundColorSpan(UiStyle.TEXT_MUTED), descStart, pValText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             pValText.setSpan(new RelativeSizeSpan(0.78f), descStart, pValText.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
 
@@ -1163,6 +1165,112 @@ final class InputUi {
             }
 
             card.addView(list, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+            // 替我批准：审核引擎切换（本地规则 vs 我的 AI 审批 / AI 只审批模式）
+            final boolean aiOn = Store.bool(c, Store.K_AI_REVIEW_ON, false);
+            final String curScope = AiReviewer.normalizeScope(Store.str(c, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_HIGH_RISK));
+            final AiReviewer.ReviewConfig rc = AiReviewer.resolveConfig(c);
+
+            LinearLayout aiBox = new LinearLayout(ctx);
+            aiBox.setOrientation(LinearLayout.VERTICAL);
+            aiBox.setBackground(UiStyle.rounded(ctx, UiStyle.BG_CARD_ALT, 18, UiStyle.STROKE_CARD, 0.9f));
+            aiBox.setPadding(dp(ctx, 14), dp(ctx, 12), dp(ctx, 14), dp(ctx, 12));
+            LinearLayout.LayoutParams ablp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            ablp.topMargin = dp(ctx, 10);
+
+            LinearLayout aiHead = new LinearLayout(ctx);
+            aiHead.setOrientation(LinearLayout.HORIZONTAL);
+            aiHead.setGravity(Gravity.CENTER_VERTICAL);
+            TextView aiTitle = new TextView(ctx);
+            aiTitle.setText("替我批准 · 审核方式（支持 AI 只审批）");
+            aiTitle.setTextColor(UiStyle.TEXT_PRIMARY);
+            aiTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            aiTitle.setTypeface(UiStyle.medium());
+            aiHead.addView(aiTitle, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+            TextView aiModelTag = UiStyle.pillBadge(ctx,
+                    aiOn ? (rc.isReady() ? rc.model : "未配API") : "本地规则",
+                    aiOn ? (rc.isReady() ? UiStyle.SUCCESS : 0xFFFFB74D) : UiStyle.TEXT_MUTED,
+                    0x16FFFFFF, 0x22FFFFFF);
+            aiHead.addView(aiModelTag);
+            aiBox.addView(aiHead, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+            LinearLayout aiToggleRow = new LinearLayout(ctx);
+            aiToggleRow.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams atlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+            atlp.topMargin = dp(ctx, 8);
+
+            TextView ruleChip = buildQuickChip("本地规则审核", !aiOn, new Runnable() {
+                @Override public void run() {
+                    CfgClient.set(ctx, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW);
+                    CfgClient.set(ctx, Store.K_AI_REVIEW_ON, "false");
+                    HookBridge.invalidate();
+                    updateAll(ctx);
+                    Toast.makeText(ctx, "替我批准：已切为本地规则审核", Toast.LENGTH_SHORT).show();
+                    render();
+                }
+            });
+            LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, dp(ctx, 38), 1f);
+            r1.rightMargin = dp(ctx, 5);
+            aiToggleRow.addView(ruleChip, r1);
+
+            TextView aiChip = buildQuickChip("我的 AI 审批", aiOn, new Runnable() {
+                @Override public void run() {
+                    CfgClient.set(ctx, Store.K_PERM_MODE, PermissionGate.MODE_AUTO_REVIEW);
+                    CfgClient.set(ctx, Store.K_AI_REVIEW_ON, "true");
+                    HookBridge.invalidate();
+                    updateAll(ctx);
+                    Toast.makeText(ctx, rc.isReady()
+                            ? ("已启用我的 AI 审批（" + rc.model + "），执行脚本将发给你的 AI 审核")
+                            : "已开启 AI 审批；请先在 Amoo LSP 设置中配置第三方 API", Toast.LENGTH_SHORT).show();
+                    render();
+                }
+            });
+            LinearLayout.LayoutParams r2 = new LinearLayout.LayoutParams(0, dp(ctx, 38), 1f);
+            r2.leftMargin = dp(ctx, 5);
+            aiToggleRow.addView(aiChip, r2);
+            aiBox.addView(aiToggleRow, atlp);
+
+            if (aiOn) {
+                LinearLayout scopeRow = new LinearLayout(ctx);
+                scopeRow.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams srlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                srlp.topMargin = dp(ctx, 7);
+
+                boolean isAll = AiReviewer.SCOPE_ALL_MUTATING.equals(curScope);
+                TextView scHigh = buildQuickChip("仅审高风险/脚本", !isAll, new Runnable() {
+                    @Override public void run() {
+                        CfgClient.set(ctx, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_HIGH_RISK);
+                        HookBridge.invalidate();
+                        render();
+                    }
+                });
+                LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, dp(ctx, 34), 1f);
+                s1.rightMargin = dp(ctx, 5);
+                scopeRow.addView(scHigh, s1);
+
+                TextView scAll = buildQuickChip("审全部非只读", isAll, new Runnable() {
+                    @Override public void run() {
+                        CfgClient.set(ctx, Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_ALL_MUTATING);
+                        HookBridge.invalidate();
+                        render();
+                    }
+                });
+                LinearLayout.LayoutParams s2 = new LinearLayout.LayoutParams(0, dp(ctx, 34), 1f);
+                s2.leftMargin = dp(ctx, 5);
+                scopeRow.addView(scAll, s2);
+                aiBox.addView(scopeRow, srlp);
+
+                TextView aiHint = new TextView(ctx);
+                aiHint.setText("会把完整命令、脚本正文与用户意图发给你的 AI 审核；即使主对话用官方 auto，也可仅用你的 AI 负责审批。");
+                aiHint.setTextColor(UiStyle.TEXT_MUTED);
+                aiHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                LinearLayout.LayoutParams ahlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                ahlp.topMargin = dp(ctx, 7);
+                aiBox.addView(aiHint, ahlp);
+            }
+
+            card.addView(aiBox, ablp);
         }
 
         private void renderModels() {

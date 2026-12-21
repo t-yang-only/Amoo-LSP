@@ -36,6 +36,11 @@ public final class Store {
     public static final String K_CTX_TOKENS = "ctx_tokens"; // 目标上下文窗口 token 数（默认 65536 = 64K，自动按模型上限适配）
     public static final String K_CTX_COMPRESS = "ctx_compress"; // 超预算时自动结构化压缩较早上下文（默认开）
     public static final String K_PERM_MODE = "perm_mode"; // ask / accept_edits / auto_review / full_access
+    public static final String K_AI_REVIEW_ON = "ai_review_on"; // 替我批准模式下是否由用户的自定义 AI 执行审批（含脚本审核）
+    public static final String K_AI_REVIEW_SCOPE = "ai_review_scope"; // high_risk（高风险命令与脚本） / all_mutating（全部非只读操作）
+    public static final String K_AI_REVIEW_MODEL = "ai_review_model"; // 审批专用模型（留空=自动复用第三方默认模型）
+    public static final String K_AI_REVIEW_BASE = "ai_review_base"; // 独立审批 API Base URL（留空=复用第三方 API）
+    public static final String K_AI_REVIEW_KEY = "ai_review_key"; // 独立审批 API Key（留空=复用第三方 API）
     public static final String K_CLOSE_KILL_APP = "close_kill_app"; // 关闭虚拟屏时是否同步杀掉应用进程（默认关：保留进程，仅关虚屏与悬浮标）
 
     private Store() { }
@@ -73,6 +78,11 @@ public final class Store {
             o.put(K_CTX_TOKENS, "65536");
             o.put(K_CTX_COMPRESS, "true");
             o.put(K_PERM_MODE, "auto_review");
+            o.put(K_AI_REVIEW_ON, "false");
+            o.put(K_AI_REVIEW_SCOPE, "high_risk");
+            o.put(K_AI_REVIEW_MODEL, "");
+            o.put(K_AI_REVIEW_BASE, "");
+            o.put(K_AI_REVIEW_KEY, "");
             o.put(K_CLOSE_KILL_APP, "false");
         } catch (Throwable ignore) { }
         return o;
@@ -113,6 +123,11 @@ public final class Store {
             o.put(K_CTX_TOKENS, sp.getString(K_CTX_TOKENS, "65536"));
             o.put(K_CTX_COMPRESS, sp.getString(K_CTX_COMPRESS, "true"));
             o.put(K_PERM_MODE, sp.getString(K_PERM_MODE, "auto_review"));
+            o.put(K_AI_REVIEW_ON, sp.getString(K_AI_REVIEW_ON, "false"));
+            o.put(K_AI_REVIEW_SCOPE, sp.getString(K_AI_REVIEW_SCOPE, "high_risk"));
+            o.put(K_AI_REVIEW_MODEL, sp.getString(K_AI_REVIEW_MODEL, ""));
+            o.put(K_AI_REVIEW_BASE, sp.getString(K_AI_REVIEW_BASE, ""));
+            o.put(K_AI_REVIEW_KEY, sp.getString(K_AI_REVIEW_KEY, ""));
             o.put(K_CLOSE_KILL_APP, sp.getString(K_CLOSE_KILL_APP, "false"));
         } catch (Throwable ignore) { }
         return o;
