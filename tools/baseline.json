@@ -1,0 +1,189 @@
+{
+  "check_all": {
+    "plain": 16,
+    "selftest": 20
+  },
+  "numbers": {
+    "plain": 33,
+    "selftest": 35
+  },
+  "device_day_tests_pass": 31,
+  "apk_signer_sha256": "3e7477ca2f2a8958dc526629f8a87f293da946d6edc9a603d074f8034da2de6e",
+  "apk_package": {
+    "name": "com.lead.amoo",
+    "version": "0.3",
+    "min_sdk": 30
+  },
+  "max_ms": {
+    "device-day-tests": 30000,
+    "apk-check": 10000,
+    "apk-signer-guard": 5000,
+    "apk-package-guard": 5000,
+    "mcp-sig": 8000,
+    "ability-sig": 8000,
+    "chatgate-sig": 8000,
+    "run-chat-harness.ps1": 8000,
+    "run-seam.ps1": 8000,
+    "run-mcp-shape.ps1": 8000,
+    "run-mcp-ability.ps1": 8000,
+    "run-mcp-demo.ps1": 8000,
+    "doc-code-guard": 3000,
+    "mcp-schema-guard": 3000,
+    "xposed-manifest-guard": 3000,
+    "shared-lib": 15000
+  },
+  "rules": {
+    "mcp-sig": {
+      "matched": {
+        "min": 8
+      },
+      "problems": {
+        "max": 0
+      }
+    },
+    "ability-sig": {
+      "matched": {
+        "min": 9
+      },
+      "problems": {
+        "max": 0
+      }
+    },
+    "chatgate-sig": {
+      "matched": {
+        "min": 4
+      },
+      "problems": {
+        "max": 0
+      }
+    },
+    "apk-check": {
+      "present": {
+        "min": 20
+      },
+      "missing": {
+        "max": 0
+      },
+      "stale": {
+        "max": 0
+      },
+      "sources": {
+        "min": 14
+      },
+      "in_dex": {
+        "min": 14
+      },
+      "stub_defs": {
+        "max": 0
+      }
+    },
+    "doc-code-guard": {
+      "checks": {
+        "min": 7
+      },
+      "fails": {
+        "max": 0
+      }
+    },
+    "mcp-schema-guard": {
+      "fails": {
+        "max": 0
+      }
+    },
+    "xposed-manifest-guard": {
+      "checks": {
+        "min": 4
+      },
+      "fails": {
+        "max": 0
+      }
+    },
+    "apk-signer-guard": {
+      "checks": {
+        "min": 4
+      },
+      "fails": {
+        "max": 0
+      }
+    },
+    "apk-package-guard": {
+      "checks": {
+        "min": 5
+      },
+      "fails": {
+        "max": 0
+      }
+    },
+    "device-day-tests": {
+      "pass": {
+        "min": 31
+      },
+      "fail": {
+        "max": 0
+      },
+      "skip": {
+        "max": 0
+      }
+    },
+    "shared-lib": {
+      "checks": {
+        "min": 13
+      },
+      "fails": {
+        "max": 0
+      }
+    },
+    "selftest-doc-code": {
+      "_optional": true,
+      "mutation": {
+        "min": 1
+      }
+    },
+    "selftest-schema": {
+      "_optional": true,
+      "mutations": {
+        "min": 5
+      },
+      "detected": {
+        "min": 5
+      }
+    },
+    "selftest-apk-check": {
+      "_optional": true
+    },
+    "selftest-xposed-manifest": {
+      "_optional": true
+    },
+    "run-chat-harness.ps1": {
+      "cases": {
+        "min": 12
+      },
+      "mutations": {
+        "min": 1
+      },
+      "red": {
+        "min": 1
+      }
+    },
+    "run-seam.ps1": {
+      "pass": {
+        "min": 14
+      }
+    },
+    "run-mcp-shape.ps1": {
+      "pass": {
+        "min": 24
+      }
+    },
+    "run-mcp-ability.ps1": {
+      "pass": {
+        "min": 10
+      }
+    },
+    "run-mcp-demo.ps1": {
+      "pass": {
+        "min": 20
+      }
+    }
+  }
+}

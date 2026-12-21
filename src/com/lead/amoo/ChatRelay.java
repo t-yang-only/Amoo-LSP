@@ -1,0 +1,2308 @@
+package com.lead.amoo;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.RectF;
+import android.os.SystemClock;
+import android.util.Base64;
+import android.util.Log;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.ConnectException;
+import java.net.HttpURLConnection;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import javax.net.ssl.SSLException;
+
+/**
+ * Coze 兼容中转（OpenAI 兼容上游 + 虚拟屏多槽位 + 个性化知识库 + 视觉识别 + 文件上传）：
+ * 1. 严格按 conversation_id 隔离会话，/v1/conversation/create 每次分配唯一 UUID，杜绝跨话题串台；
+ * 2. 统一目标上下文窗口默认 64K（65536 tokens），按模型上限自动适配，并在超预算/报超长时触发结构化上下文压缩；
+ * 3. 每步工具调用向模型与 UI 发送编号化、带槽位/当前应用/耗时/参数摘要的详细执行步骤；
+ * 4. 完整支持 /v1/files/upload、object_string 多模态上传与 vs_see 实时截图视觉识别（自动降级纯文本兼容）。
+ */
+final class ChatRelay {
+    private static final String TAG = "AmooChatRelay";
+    private static final Object LOCK = new Object();
+    private static final Object UPLOAD_LOCK = new Object();
+
+    private static Map<String, SessionState> sSessions;
+    private static final int DEFAULT_CTX_TOKENS = 65536; // 统一目标 64K
+    private static final int MIN_CTX_TOKENS = 8192;
+    private static final int MAX_CTX_TOKENS = 262144;
+    private static final int HIST_MAX_MSGS = 48;
+    private static final int HIST_MAX_CIDS = 24;
+    private static final int HIST_MSG_MAX_CHARS = 6000;
+    private static final int KEEP_RECENT_TURNS = 6;
+    private static final int KEEP_RECENT_IMAGES = 2;
+
+    private static final int UPSTREAM_CONNECT_TIMEOUT_MS = 30000;
+    private static final int UPSTREAM_READ_TIMEOUT_MS = 95000;
+    private static final int UPSTREAM_MAX_ATTEMPTS = 3;
+    private static final int TOOL_CONTENT_HOLD_LIMIT = 400;
+
+    private static final ThreadLocal<Integer> TL_DEFAULT_SLOT = new ThreadLocal<Integer>();
+    private static final Map<String, Integer> RUNTIME_MODEL_MAX_CTX = new ConcurrentHashMap<String, Integer>();
+    private static final Pattern CTX_LIMIT_PAT = Pattern.compile("(?:maximum context length(?:\\s+is)?\\s*[:=]?\\s*|context_length_exceeded[^0-9]{0,40}|max[^0-9]{0,24}tokens?[^0-9]{0,12})(\\d{4,7})", Pattern.CASE_INSENSITIVE);
+
+    private ChatRelay() { }
+
+    static final class SessionState {
+        final List<JSONObject> messages = new ArrayList<JSONObject>();
+        String summary = "";
+        long updatedAt = System.currentTimeMillis();
+    }
+
+    static final class UserTurn {
+        String plainText = "";
+        String displayText = "";
+        final List<String> imageDataUrls = new ArrayList<String>();
+        final List<JSONObject> attachments = new ArrayList<JSONObject>();
+    }
+
+    /** 供 TaskPushEngine 在熄屏无头模式下直接驱动完整 AI 智能体工具循环（绑定独立虚屏槽位）。 */
+    static String runHeadlessTask(Context ctx, String taskId, int slot, String prompt) throws Exception {
+        TL_DEFAULT_SLOT.set(Integer.valueOf(slot));
+        try {
+            DeltaSink silent = new DeltaSink() {
+                @Override public void delta(String part) { }
+                @Override public void reasoning(String part) { }
+                @Override public void tool(String callId, String name, String displayName, String args, String result) {
+                    Log.i(TAG, "headless[" + taskId + "] " + displayName + " -> " + cut(result, 120));
+                }
+            };
+            String cid = "agent:task:" + taskId;
+            UserTurn ut = new UserTurn();
+            ut.plainText = prompt == null ? "" : prompt;
+            ut.displayText = ut.plainText;
+            return agentStream(ctx, cid, ut, silent);
+        } finally {
+            TL_DEFAULT_SLOT.remove();
+        }
+    }
+
+    static final class Reply {
+        final int code; final String type; final String body;
+        Reply(int c, String t, String b) { code = c; type = t; body = b; }
+    }
+
+    interface DeltaSink {
+        void delta(String part);
+        void reasoning(String part);
+        void tool(String callId, String name, String displayName, String args, String result);
+    }
+
+    // ---------------- 非 chat 的 Coze 端点 ----------------
+
+    static Reply route(Context ctx, String method, String path, String query, String body) {
+        try {
+            if (path.endsWith("/v1/conversation/create")) {
+                // 每次新建对话都分配独立 UUID，彻底隔离上下文，绝不复用静态 cv-relay
+                String newCid = "agent:main:" + UUID.randomUUID().toString();
+                long nowSec = System.currentTimeMillis() / 1000L;
+                return new Reply(200, "application/json; charset=utf-8",
+                        "{\"code\":0,\"msg\":\"\",\"data\":{\"id\":\"" + newCid + "\",\"created_at\":" + nowSec + "}}");
+            }
+            if (path.contains("/v1/bots/")) {
+                String bot = path.substring(path.lastIndexOf('/') + 1);
+                return new Reply(200, "application/json; charset=utf-8",
+                        "{\"code\":0,\"data\":{\"bot_id\":\"" + VsScreen.esc(bot)
+                                + "\",\"name\":\"Amoo 智能体助手\",\"description\":\"Custom API relay with virtual-screen, vision & KB\",\"icon_url\":\"\"}}");
+            }
+            if (path.endsWith("/feedback")) {
+                return new Reply(200, "application/json; charset=utf-8", "{\"code\":0}");
+            }
+            return new Reply(404, "application/json; charset=utf-8", "{\"code\":-1,\"msg\":\"not found\"}");
+        } catch (Throwable t) {
+            Log.w(TAG, "route err: " + t);
+            return new Reply(500, "application/json; charset=utf-8",
+                    "{\"code\":-1,\"msg\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}");
+        }
+    }
+
+    // ---------------- /v1/files/upload：完整 multipart 二进制上传 ----------------
+
+    static Reply handleFileUpload(Context ctx, Map<String, String> headers, byte[] rawBody) {
+        try {
+            if (rawBody == null || rawBody.length == 0) {
+                return new Reply(400, "application/json; charset=utf-8", "{\"code\":-1,\"msg\":\"empty upload body\"}");
+            }
+            String ct = headers == null ? "" : headers.get("content-type");
+            if (ct == null) ct = "";
+            String boundary = extractBoundary(ct);
+            String origName = "upload_" + System.currentTimeMillis() + ".bin";
+            String partMime = "application/octet-stream";
+            byte[] fileBytes = rawBody;
+
+            if (boundary != null && !boundary.isEmpty()) {
+                MultipartFile mp = parseMultipartFile(rawBody, boundary);
+                if (mp != null) {
+                    if (mp.filename != null && !mp.filename.isEmpty()) origName = mp.filename;
+                    if (mp.contentType != null && !mp.contentType.isEmpty()) partMime = mp.contentType;
+                    if (mp.data != null) fileBytes = mp.data;
+                }
+            }
+
+            // Normalize filename (CozeClient sometimes passes full path as filename)
+            String baseName = origName.replace('\\', '/');
+            int slash = baseName.lastIndexOf('/');
+            if (slash >= 0) baseName = baseName.substring(slash + 1);
+            baseName = baseName.replaceAll("[\\r\\n\\t\"'*?<>|:]", "_").trim();
+            if (baseName.isEmpty()) baseName = "file_" + System.currentTimeMillis() + ".bin";
+            if ("application/octet-stream".equals(partMime)) partMime = guessMime(baseName);
+
+            String fileId = "f-" + System.currentTimeMillis() + "-" + UUID.randomUUID().toString().substring(0, 6);
+            String datePrefix = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+            String kbRel = "uploads/" + datePrefix + "_" + fileId + "_" + baseName;
+            String kbAbs = KbStore.absPath(kbRel);
+
+            // 1. Save local app cache copy (fast zero-su read for vision & text inspection)
+            File cacheDir = new File(ctx.getFilesDir(), "uploads");
+            if (!cacheDir.exists()) cacheDir.mkdirs();
+            File cacheFile = new File(cacheDir, fileId + "_" + baseName);
+            FileOutputStream fos = new FileOutputStream(cacheFile);
+            fos.write(fileBytes);
+            fos.close();
+
+            // 2. Mirror into user-visible KB directory /storage/emulated/0/LLM/uploads/
+            boolean kbSaved = false;
+            try {
+                KbStore.writeBytes(kbRel, fileBytes);
+                kbSaved = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "upload mirror to KB failed: " + t);
+            }
+
+            long nowSec = System.currentTimeMillis() / 1000L;
+            JSONObject rec = new JSONObject();
+            rec.put("id", fileId);
+            rec.put("file_name", baseName);
+            rec.put("mime", partMime);
+            rec.put("bytes", fileBytes.length);
+            rec.put("rel_path", kbRel);
+            rec.put("abs_path", kbSaved ? kbAbs : cacheFile.getAbsolutePath());
+            rec.put("kb_saved", kbSaved);
+            rec.put("cache_path", cacheFile.getAbsolutePath());
+            rec.put("created_at", nowSec);
+            saveUploadRecord(ctx, rec);
+
+            JSONObject resp = new JSONObject();
+            resp.put("code", 0);
+            resp.put("msg", "");
+            resp.put("data", rec);
+            Log.i(TAG, "upload ok id=" + fileId + " name=" + baseName + " bytes=" + fileBytes.length + " abs=" + rec.optString("abs_path"));
+            return new Reply(200, "application/json; charset=utf-8", resp.toString());
+        } catch (Throwable t) {
+            Log.w(TAG, "handleFileUpload err: " + t, t);
+            return new Reply(500, "application/json; charset=utf-8",
+                    "{\"code\":-1,\"msg\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}");
+        }
+    }
+
+    private static final class MultipartFile {
+        String filename;
+        String contentType;
+        byte[] data;
+    }
+
+    private static String extractBoundary(String ct) {
+        if (ct == null) return null;
+        int i = ct.toLowerCase(Locale.US).indexOf("boundary=");
+        if (i < 0) return null;
+        String b = ct.substring(i + 9).trim();
+        int semi = b.indexOf(';');
+        if (semi >= 0) b = b.substring(0, semi).trim();
+        if (b.startsWith("\"") && b.endsWith("\"") && b.length() >= 2) b = b.substring(1, b.length() - 1);
+        return b;
+    }
+
+    private static int indexOfBytes(byte[] hay, byte[] needle, int from) {
+        if (hay == null || needle == null || needle.length == 0 || from >= hay.length) return -1;
+        int limit = hay.length - needle.length;
+        outer:
+        for (int i = Math.max(0, from); i <= limit; i++) {
+            for (int j = 0; j < needle.length; j++) {
+                if (hay[i + j] != needle[j]) continue outer;
+            }
+            return i;
+        }
+        return -1;
+    }
+
+    private static MultipartFile parseMultipartFile(byte[] raw, String boundary) throws Exception {
+        byte[] marker = ("--" + boundary).getBytes("ISO-8859-1");
+        byte[] hdrEnd = new byte[]{'\r', '\n', '\r', '\n'};
+        int pos = indexOfBytes(raw, marker, 0);
+        while (pos >= 0) {
+            int partStart = pos + marker.length;
+            if (partStart + 2 <= raw.length && raw[partStart] == '-' && raw[partStart + 1] == '-') break;
+            if (partStart + 2 <= raw.length && raw[partStart] == '\r' && raw[partStart + 1] == '\n') partStart += 2;
+            int he = indexOfBytes(raw, hdrEnd, partStart);
+            if (he < 0) break;
+            String hdrText = new String(raw, partStart, he - partStart, "UTF-8");
+            int dataStart = he + 4;
+            int nextMarker = indexOfBytes(raw, marker, dataStart);
+            int dataEnd = nextMarker >= 0 ? nextMarker : raw.length;
+            if (dataEnd >= 2 && raw[dataEnd - 2] == '\r' && raw[dataEnd - 1] == '\n') dataEnd -= 2;
+            if (hdrText.toLowerCase(Locale.US).contains("filename=") || hdrText.toLowerCase(Locale.US).contains("name=\"file\"")) {
+                MultipartFile mf = new MultipartFile();
+                Matcher fm = Pattern.compile("filename=\"([^\"]+)\"").matcher(hdrText);
+                if (fm.find()) mf.filename = fm.group(1);
+                Matcher cm = Pattern.compile("(?i)content-type:\\s*([^\\r\\n;]+)").matcher(hdrText);
+                if (cm.find()) mf.contentType = cm.group(1).trim();
+                int len = Math.max(0, dataEnd - dataStart);
+                mf.data = new byte[len];
+                System.arraycopy(raw, dataStart, mf.data, 0, len);
+                return mf;
+            }
+            pos = nextMarker;
+        }
+        return null;
+    }
+
+    private static String guessMime(String name) {
+        String low = name == null ? "" : name.toLowerCase(Locale.US);
+        if (low.endsWith(".png")) return "image/png";
+        if (low.endsWith(".jpg") || low.endsWith(".jpeg")) return "image/jpeg";
+        if (low.endsWith(".webp")) return "image/webp";
+        if (low.endsWith(".gif")) return "image/gif";
+        if (low.endsWith(".md") || low.endsWith(".txt")) return "text/plain";
+        if (low.endsWith(".json")) return "application/json";
+        if (low.endsWith(".csv")) return "text/csv";
+        if (low.endsWith(".pdf")) return "application/pdf";
+        return "application/octet-stream";
+    }
+
+    private static void saveUploadRecord(Context ctx, JSONObject rec) {
+        synchronized (UPLOAD_LOCK) {
+            try {
+                JSONObject idx = loadUploadsIndex(ctx);
+                idx.put(rec.optString("id"), rec);
+                // Keep most recent 60 upload metadata entries
+                if (idx.length() > 60) {
+                    List<String> ks = new ArrayList<String>();
+                    Iterator<String> it = idx.keys();
+                    while (it.hasNext()) ks.add(it.next());
+                    Collections.sort(ks);
+                    while (ks.size() > 60) {
+                        idx.remove(ks.remove(0));
+                    }
+                }
+                File f = new File(ctx.getFilesDir(), "uploads_index.json");
+                FileOutputStream fos = new FileOutputStream(f);
+                fos.write(idx.toString().getBytes("UTF-8"));
+                fos.close();
+            } catch (Throwable t) { Log.w(TAG, "saveUploadRecord err: " + t); }
+        }
+    }
+
+    private static JSONObject loadUploadsIndex(Context ctx) {
+        try {
+            File f = new File(ctx.getFilesDir(), "uploads_index.json");
+            if (!f.exists()) return new JSONObject();
+            return new JSONObject(readAll(new FileInputStream(f)));
+        } catch (Throwable ignore) {
+            return new JSONObject();
+        }
+    }
+
+    static String listUploadsJson(Context ctx) {
+        synchronized (UPLOAD_LOCK) {
+            try {
+                JSONObject idx = loadUploadsIndex(ctx);
+                JSONArray arr = new JSONArray();
+                Iterator<String> it = idx.keys();
+                while (it.hasNext()) {
+                    JSONObject r = idx.optJSONObject(it.next());
+                    if (r != null) arr.put(r);
+                }
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("uploads_dir", KbStore.absPath("uploads"));
+                out.put("count", arr.length());
+                out.put("files", arr);
+                return out.toString();
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            }
+        }
+    }
+
+    static String clearHistoryJson(Context ctx, String cid) {
+        synchronized (LOCK) {
+            try {
+                Map<String, SessionState> map = sessions(ctx);
+                int before = map.size();
+                if (cid == null || cid.trim().isEmpty() || "all".equalsIgnoreCase(cid.trim())) {
+                    map.clear();
+                } else {
+                    map.remove(cid.trim());
+                }
+                persistSessions(ctx);
+                return "{\"ok\":true,\"cleared\":true,\"before\":" + before + ",\"after\":" + map.size() + "}";
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            }
+        }
+    }
+
+    // ---------------- /v3/chat：流式 SSE ----------------
+
+    static void handleChat(Context ctx, OutputStream out, String body, String query) throws Exception {
+        JSONObject req = new JSONObject(body == null || body.isEmpty() ? "{}" : body);
+        UserTurn userTurn = parseUserTurn(ctx, req);
+        String cid = param(query, "conversation_id");
+        if (cid.isEmpty()) cid = req.optString("conversation_id", "");
+        if (cid.isEmpty() || "cv-relay".equals(cid)) {
+            cid = "agent:main:" + UUID.randomUUID().toString();
+        }
+        Log.i(TAG, "chat cid=" + cid + " user=" + cut(userTurn.displayText, 100)
+                + " imgs=" + userTurn.imageDataUrls.size() + " files=" + userTurn.attachments.size());
+        String bot = req.optString("bot_id", "");
+        if (bot.isEmpty()) bot = param(query, "bot_id");
+        if (bot.isEmpty()) bot = "bot-relay";
+        String chatId = "chat-relay-" + System.currentTimeMillis();
+        final long tNow = System.currentTimeMillis();
+        final String msgId = "msg-relay-" + tNow;
+
+        String head = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: text/event-stream; charset=utf-8\r\n"
+                + "Cache-Control: no-cache\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(head.getBytes("UTF-8"));
+        out.flush();
+
+        final Object outLock = new Object();
+        final int[] idx = new int[]{0};
+        sendFrame(out, outLock, idx, "conversation.chat.created", baseJson(chatId, cid, bot, "created").toString());
+        sendFrame(out, outLock, idx, "conversation.chat.in_progress", baseJson(chatId, cid, bot, "in_progress").toString());
+
+        final AtomicBoolean streamActive = new AtomicBoolean(true);
+        Thread keepAlive = new Thread(new Runnable() {
+            @Override public void run() {
+                while (streamActive.get()) {
+                    try { Thread.sleep(15000L); } catch (InterruptedException ie) { break; }
+                    if (!streamActive.get()) break;
+                    try {
+                        synchronized (outLock) {
+                            if (!streamActive.get()) break;
+                            out.write(": keepalive\n\n".getBytes("UTF-8"));
+                            out.flush();
+                        }
+                    } catch (Throwable t) {
+                        streamActive.set(false);
+                        break;
+                    }
+                }
+            }
+        }, "amoo-sse-ka");
+        keepAlive.setDaemon(true);
+        keepAlive.start();
+
+        final String fcid = cid;
+        final String fbot = bot;
+        final StringBuilder emitted = new StringBuilder();
+        DeltaSink sink = new DeltaSink() {
+            @Override public void delta(String part) {
+                try {
+                    if (part == null || part.isEmpty()) return;
+                    emitted.append(part);
+                    JSONObject d = new JSONObject();
+                    d.put("id", msgId); d.put("conversation_id", fcid); d.put("bot_id", fbot);
+                    d.put("role", "assistant"); d.put("type", "answer"); d.put("content", part);
+                    d.put("created_at", System.currentTimeMillis() / 1000L);
+                    sendFrame(out, outLock, idx, "conversation.message.delta", d.toString());
+                } catch (Throwable ignore) { }
+            }
+            @Override public void reasoning(String part) {
+                try {
+                    if (part == null || part.isEmpty()) return;
+                    JSONObject d = new JSONObject();
+                    d.put("id", msgId); d.put("conversation_id", fcid); d.put("bot_id", fbot);
+                    d.put("role", "assistant"); d.put("type", "answer");
+                    d.put("content", "");
+                    d.put("reasoning_content", part);
+                    d.put("created_at", System.currentTimeMillis() / 1000L);
+                    sendFrame(out, outLock, idx, "conversation.message.delta", d.toString());
+                } catch (Throwable ignore) { }
+            }
+            @Override public void tool(String callId, String name, String displayName, String args, String result) {
+                try {
+                    long ts = System.currentTimeMillis() / 1000L;
+                    long ns = System.nanoTime();
+                    String cid2 = (callId == null || callId.isEmpty()) ? ("call-" + ns) : callId;
+                    JSONObject meta = new JSONObject();
+                    meta.put("call_id", cid2);
+                    JSONObject fc = new JSONObject();
+                    fc.put("id", "fc-" + ns); fc.put("conversation_id", fcid); fc.put("bot_id", fbot);
+                    fc.put("role", "assistant"); fc.put("type", "function_call");
+                    JSONObject cj = new JSONObject();
+                    String dn = (displayName == null || displayName.isEmpty()) ? friendlyName(name) : displayName;
+                    cj.put("name", name);
+                    cj.put("arguments", args == null ? "{}" : args);
+                    cj.put("displayName", dn);
+                    cj.put("display_name", dn);
+                    fc.put("content", cj.toString());
+                    fc.put("meta_data", meta);
+                    fc.put("created_at", ts);
+                    sendFrame(out, outLock, idx, "conversation.message.completed", fc.toString());
+
+                    JSONObject tr = new JSONObject();
+                    tr.put("id", "tr-" + ns); tr.put("conversation_id", fcid); tr.put("bot_id", fbot);
+                    tr.put("role", "assistant"); tr.put("type", "tool_response");
+                    tr.put("content", result == null ? "" : result);
+                    tr.put("meta_data", meta);
+                    tr.put("created_at", ts);
+                    sendFrame(out, outLock, idx, "conversation.message.completed", tr.toString());
+                } catch (Throwable ignore) { }
+            }
+        };
+
+        String answer = "";
+        try {
+            answer = agentStream(ctx, cid, userTurn, sink);
+        } catch (Throwable t) {
+            Log.w(TAG, "agent err: " + t, t);
+            if (t instanceof SocketTimeoutException) {
+                answer = "（上游接口响应超时，已自动重试 " + UPSTREAM_MAX_ATTEMPTS + " 次仍未响应，请稍后重试或切换其他模型）";
+            } else {
+                answer = "（中转失败：" + String.valueOf(t) + "）";
+            }
+        } finally {
+            streamActive.set(false);
+            try { keepAlive.interrupt(); } catch (Throwable ignore) { }
+        }
+
+        if (emitted.length() == 0 && answer != null && !answer.isEmpty()) sink.delta(answer);
+        String full = emitted.toString();
+
+        JSONObject done = new JSONObject();
+        done.put("id", msgId); done.put("conversation_id", cid); done.put("bot_id", bot);
+        done.put("role", "assistant"); done.put("type", "answer");
+        done.put("content", full); done.put("content_type", "text");
+        done.put("created_at", System.currentTimeMillis() / 1000L);
+        sendFrame(out, outLock, idx, "conversation.message.completed", done.toString());
+        JSONObject fin = baseJson(chatId, cid, bot, "completed");
+        JSONObject usage = new JSONObject();
+        usage.put("token_count", estimateTokens(full));
+        usage.put("output_count", estimateTokens(full));
+        usage.put("input_count", estimateTokens(userTurn.displayText));
+        fin.put("usage", usage);
+        sendFrame(out, outLock, idx, "conversation.chat.completed", fin.toString());
+        synchronized (outLock) { out.flush(); }
+    }
+
+    private static JSONObject baseJson(String chatId, String cid, String bot, String status) throws Exception {
+        JSONObject o = new JSONObject();
+        o.put("id", chatId); o.put("conversation_id", cid); o.put("bot_id", bot); o.put("status", status);
+        o.put("created_at", System.currentTimeMillis() / 1000L);
+        return o;
+    }
+
+    private static void sendFrame(OutputStream out, Object outLock, int[] idx, String event, String data) throws Exception {
+        synchronized (outLock) {
+            idx[0]++;
+            String frame = "id: " + idx[0] + "\nevent: " + event + "\ndata: " + data + "\n\n";
+            out.write(frame.getBytes("UTF-8"));
+            out.flush();
+        }
+    }
+
+    // ---------------- 会话历史（严格按 cid 隔离 + 摘要持久化） ----------------
+
+    private static Map<String, SessionState> sessions(Context ctx) {
+        if (sSessions == null) {
+            sSessions = readSessions(ctx);
+        }
+        return sSessions;
+    }
+
+    private static SessionState sessionLoad(Context ctx, String cid) {
+        synchronized (LOCK) {
+            Map<String, SessionState> map = sessions(ctx);
+            SessionState st = map.get(cid);
+            if (st == null) {
+                st = new SessionState();
+                map.put(cid, st);
+            }
+            st.updatedAt = System.currentTimeMillis();
+            return st;
+        }
+    }
+
+    private static void persistSessions(Context ctx) {
+        synchronized (LOCK) {
+            try {
+                Map<String, SessionState> map = sessions(ctx);
+                // Evict oldest sessions beyond HIST_MAX_CIDS
+                if (map.size() > HIST_MAX_CIDS) {
+                    List<Map.Entry<String, SessionState>> entries = new ArrayList<Map.Entry<String, SessionState>>(map.entrySet());
+                    Collections.sort(entries, new java.util.Comparator<Map.Entry<String, SessionState>>() {
+                        @Override public int compare(Map.Entry<String, SessionState> a, Map.Entry<String, SessionState> b) {
+                            return Long.compare(b.getValue().updatedAt, a.getValue().updatedAt);
+                        }
+                    });
+                    Map<String, SessionState> kept = new LinkedHashMap<String, SessionState>();
+                    for (int i = 0; i < Math.min(HIST_MAX_CIDS, entries.size()); i++) {
+                        kept.put(entries.get(i).getKey(), entries.get(i).getValue());
+                    }
+                    map.clear();
+                    map.putAll(kept);
+                }
+                JSONObject root = new JSONObject();
+                for (Map.Entry<String, SessionState> e : map.entrySet()) {
+                    SessionState st = e.getValue();
+                    JSONObject obj = new JSONObject();
+                    obj.put("summary", st.summary == null ? "" : st.summary);
+                    obj.put("updatedAt", st.updatedAt);
+                    JSONArray a = new JSONArray();
+                    int start = Math.max(0, st.messages.size() - HIST_MAX_MSGS);
+                    for (int i = start; i < st.messages.size(); i++) a.put(st.messages.get(i));
+                    obj.put("messages", a);
+                    root.put(e.getKey(), obj);
+                }
+                File f = new File(ctx.getFilesDir(), "relay_history.json");
+                FileOutputStream fo = new FileOutputStream(f);
+                fo.write(root.toString().getBytes("UTF-8"));
+                fo.close();
+            } catch (Throwable t) { Log.w(TAG, "persistSessions err: " + t); }
+        }
+    }
+
+    private static Map<String, SessionState> readSessions(Context ctx) {
+        Map<String, SessionState> out = new LinkedHashMap<String, SessionState>();
+        try {
+            File f = new File(ctx.getFilesDir(), "relay_history.json");
+            if (!f.exists()) return out;
+            JSONObject root = new JSONObject(readAll(new FileInputStream(f)));
+            Iterator<String> it = root.keys();
+            while (it.hasNext() && out.size() < HIST_MAX_CIDS) {
+                String cid = it.next();
+                if ("cv-relay".equals(cid)) continue; // 丢弃旧版共享串台键
+                Object raw = root.opt(cid);
+                SessionState st = new SessionState();
+                if (raw instanceof JSONObject) {
+                    JSONObject jo = (JSONObject) raw;
+                    st.summary = jo.optString("summary", "");
+                    st.updatedAt = jo.optLong("updatedAt", System.currentTimeMillis());
+                    JSONArray a = jo.optJSONArray("messages");
+                    if (a != null) {
+                        for (int i = 0; i < a.length(); i++) {
+                            JSONObject m = a.optJSONObject(i);
+                            if (m != null) st.messages.add(m);
+                        }
+                    }
+                } else if (raw instanceof JSONArray) {
+                    JSONArray a = (JSONArray) raw;
+                    for (int i = 0; i < a.length(); i++) {
+                        JSONObject m = a.optJSONObject(i);
+                        if (m != null) st.messages.add(m);
+                    }
+                }
+                out.put(cid, st);
+            }
+        } catch (Throwable t) { Log.w(TAG, "readSessions err: " + t); }
+        return out;
+    }
+
+    // ---------------- 上下文窗口预算与自动结构化压缩 ----------------
+
+    private static int configuredCtxTokens(JSONObject cfg) {
+        int want = DEFAULT_CTX_TOKENS;
+        try {
+            int v = Integer.parseInt(Store.str(cfg, Store.K_CTX_TOKENS, String.valueOf(DEFAULT_CTX_TOKENS)).trim());
+            if (v >= MIN_CTX_TOKENS && v <= MAX_CTX_TOKENS) want = v;
+        } catch (Throwable ignore) { }
+        return want;
+    }
+
+    /** 按已知模型上限与运行期动态学习上限自适应，确保绝不超出模型自身最大上下文。 */
+    static int modelMaxContextTokens(String model) {
+        if (model == null) return DEFAULT_CTX_TOKENS;
+        String m = model.trim().toLowerCase(Locale.US);
+        Integer learned = RUNTIME_MODEL_MAX_CTX.get(m);
+        if (learned != null && learned.intValue() >= 4096) return learned.intValue();
+        if (m.contains("ui-tars") || m.contains("doubao-1.5-ui")) return 32768;
+        if (m.equals("gpt-4") || m.startsWith("gpt-4-0")) return 8192;
+        if (m.contains("gpt-4-32k")) return 32768;
+        if (m.startsWith("gpt-3.5")) return 16384;
+        if (m.contains("deepseek")) return 65536;
+        if (m.contains("gpt-4o") || m.contains("gpt-5") || m.contains("claude")
+                || m.contains("gemini") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) {
+            return 131072;
+        }
+        if (m.contains("qwen") || m.contains("glm") || m.contains("kimi") || m.contains("moonshot")) return 65536;
+        return DEFAULT_CTX_TOKENS;
+    }
+
+    static int effectiveCtxBudget(JSONObject cfg, String model) {
+        return Math.min(configuredCtxTokens(cfg), modelMaxContextTokens(model));
+    }
+
+    static int estimateTokens(String s) {
+        if (s == null || s.isEmpty()) return 0;
+        int cjk = 0;
+        int other = 0;
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char ch = s.charAt(i);
+            if (ch >= 0x2E80 && ch <= 0x9FFF || ch >= 0xF900 && ch <= 0xFAFF || ch >= 0xFF00) cjk++;
+            else other++;
+        }
+        return (int) Math.ceil(cjk / 1.45 + other / 3.8);
+    }
+
+    static int estimateMessagesTokens(JSONArray messages) {
+        if (messages == null) return 0;
+        int total = 0;
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            total += 8;
+            Object c = m.opt("content");
+            if (c instanceof String) {
+                total += estimateTokens((String) c);
+            } else if (c instanceof JSONArray) {
+                JSONArray parts = (JSONArray) c;
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject pt = parts.optJSONObject(j);
+                    if (pt == null) continue;
+                    String tp = pt.optString("type", "");
+                    if ("image_url".equals(tp)) total += 1200;
+                    else total += estimateTokens(pt.optString("text", ""));
+                }
+            }
+            JSONArray tcs = m.optJSONArray("tool_calls");
+            if (tcs != null) total += estimateTokens(tcs.toString());
+        }
+        return total;
+    }
+
+    private static int parseContextLimitFromError(String err) {
+        if (err == null || err.isEmpty()) return -1;
+        Matcher m = CTX_LIMIT_PAT.matcher(err);
+        if (m.find()) {
+            try {
+                int v = Integer.parseInt(m.group(1));
+                if (v >= 4096 && v <= 2000000) return v;
+            } catch (Throwable ignore) { }
+        }
+        return -1;
+    }
+
+    private static boolean isContextLengthError(String err) {
+        if (err == null || err.isEmpty()) return false;
+        String low = err.toLowerCase(Locale.US);
+        return low.contains("context_length") || low.contains("maximum context length")
+                || low.contains("context window") || low.contains("too many tokens")
+                || low.contains("prompt is too long") || low.contains("token limit");
+    }
+
+    private static boolean isVisionUnsupportedError(String err) {
+        if (err == null || err.isEmpty()) return false;
+        String low = err.toLowerCase(Locale.US);
+        return low.contains("image_url") || low.contains("vision") || low.contains("multimodal")
+                || low.contains("content must be a string") || low.contains("does not support image");
+    }
+
+    /** 将较早的持久化对话历史结构化压缩到 session.summary，始终保留最近 KEEP_RECENT_TURNS 条原文。 */
+    private static void compactSessionHistoryIfNeeded(
+            Context ctx, String cid, SessionState session,
+            String url, String key, String model,
+            int budgetTokens, boolean compressOn, boolean allowReasoning, DeltaSink sink) {
+        List<JSONObject> toFold = null;
+        String prevSummary = "";
+        int approxHistTokens = 0;
+        synchronized (LOCK) {
+            for (JSONObject m : session.messages) {
+                approxHistTokens += estimateTokens(m.optString("content", "")) + 10;
+            }
+            approxHistTokens += estimateTokens(session.summary);
+            int trigger = Math.max(4096, (int) (budgetTokens * 0.55));
+            if (!compressOn || (approxHistTokens < trigger && session.messages.size() <= 18)) return;
+            if (session.messages.size() <= KEEP_RECENT_TURNS) return;
+            int cutIdx = session.messages.size() - KEEP_RECENT_TURNS;
+            toFold = new ArrayList<JSONObject>(session.messages.subList(0, cutIdx));
+            prevSummary = session.summary == null ? "" : session.summary;
+        }
+        if (toFold == null || toFold.isEmpty()) return;
+
+        String newSummary = summarizeTurnsUpstream(url, key, model, prevSummary, toFold);
+        synchronized (LOCK) {
+            if (session.messages.size() > KEEP_RECENT_TURNS) {
+                int removeCount = Math.min(toFold.size(), session.messages.size() - KEEP_RECENT_TURNS);
+                for (int i = 0; i < removeCount; i++) session.messages.remove(0);
+            }
+            session.summary = newSummary;
+            session.updatedAt = System.currentTimeMillis();
+        }
+        persistSessions(ctx);
+        int afterTok = estimateTokens(newSummary);
+        Log.i(TAG, "compacted history cid=" + cid + " before~" + approxHistTokens + "tok -> summary~" + afterTok + "tok");
+        if (allowReasoning && sink != null) {
+            sink.reasoning("已自动压缩较早对话上下文（约 " + (approxHistTokens / 1000) + "K → "
+                    + Math.max(1, afterTok / 1000) + "K tokens，上限 " + (budgetTokens / 1024) + "K）\n");
+        }
+    }
+
+    private static String summarizeTurnsUpstream(String url, String key, String model, String prevSummary, List<JSONObject> turns) {
+        StringBuilder transcript = new StringBuilder();
+        if (prevSummary != null && !prevSummary.trim().isEmpty()) {
+            transcript.append("【已有历史摘要】\n").append(prevSummary.trim()).append("\n\n");
+        }
+        transcript.append("【待压缩对话记录】\n");
+        for (int i = 0; i < turns.size(); i++) {
+            JSONObject m = turns.get(i);
+            transcript.append(m.optString("role", "user")).append(": ")
+                    .append(cut(m.optString("content", ""), 900)).append("\n");
+        }
+        String fallback = deterministicSummary(prevSummary, turns);
+        HttpURLConnection conn = null;
+        try {
+            JSONArray msgs = new JSONArray();
+            msgs.put(msg("system", "你是上下文压缩器。请把给定对话压缩成精炼中文结构化摘要（不超过 500 字），严格保留："
+                    + "1) 用户当前明确目标；2) 已验证的事实/结论/文件路径；3) 未完成事项。严禁引入无关历史话题，不要输出多余寒暄。"));
+            msgs.put(msg("user", cut(transcript.toString(), 14000)));
+            JSONObject body = new JSONObject();
+            body.put("model", model);
+            body.put("messages", msgs);
+            body.put("stream", false);
+            body.put("max_tokens", 900);
+            byte[] bytes = body.toString().getBytes("UTF-8");
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(25000);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connection", "close");
+            if (!key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + key);
+            OutputStream os = conn.getOutputStream();
+            os.write(bytes); os.flush(); os.close();
+            int code = conn.getResponseCode();
+            if (code >= 200 && code < 300) {
+                JSONObject resp = new JSONObject(readAll(conn.getInputStream()));
+                JSONArray ch = resp.optJSONArray("choices");
+                if (ch != null && ch.length() > 0) {
+                    String s = ch.getJSONObject(0).getJSONObject("message").optString("content", "").trim();
+                    if (!s.isEmpty()) return cut(s, 2200);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "summarizeTurnsUpstream fallback: " + t);
+        } finally {
+            if (conn != null) try { conn.disconnect(); } catch (Throwable ignore) { }
+        }
+        return fallback;
+    }
+
+    private static String deterministicSummary(String prevSummary, List<JSONObject> turns) {
+        StringBuilder sb = new StringBuilder();
+        if (prevSummary != null && !prevSummary.trim().isEmpty()) {
+            sb.append(cut(prevSummary.trim(), 600)).append("\n");
+        }
+        for (int i = 0; i < turns.size(); i++) {
+            JSONObject m = turns.get(i);
+            String role = "user".equals(m.optString("role")) ? "用户" : "助手";
+            sb.append("- ").append(role).append("：").append(cut(m.optString("content", "").replace('\n', ' '), 160)).append("\n");
+            if (sb.length() > 1800) break;
+        }
+        return sb.toString().trim();
+    }
+
+    /** 清理较早截图（仅保留最新 KEEP_RECENT_IMAGES 张活图），并折叠较早工具输出 + 在超预算时压缩工具循环中间轮次。 */
+    private static void compactLoopMessages(JSONArray messages, int budgetTokens, boolean compressOn) {
+        // 1. Prune old base64 images beyond latest KEEP_RECENT_IMAGES so multimodal vision stays within budget
+        int imgMsgsSeen = 0;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            Object c = m.opt("content");
+            if (!(c instanceof JSONArray)) continue;
+            JSONArray parts = (JSONArray) c;
+            boolean hasImg = false;
+            StringBuilder textOnly = new StringBuilder();
+            for (int j = 0; j < parts.length(); j++) {
+                JSONObject pt = parts.optJSONObject(j);
+                if (pt == null) continue;
+                if ("image_url".equals(pt.optString("type"))) hasImg = true;
+                else if ("text".equals(pt.optString("type"))) {
+                    if (textOnly.length() > 0) textOnly.append('\n');
+                    textOnly.append(pt.optString("text", ""));
+                }
+            }
+            if (hasImg) {
+                imgMsgsSeen++;
+                if (imgMsgsSeen > KEEP_RECENT_IMAGES) {
+                    try {
+                        m.put("content", textOnly.toString() + "\n[较早截图像素已自动释放以节省上下文，如需再次查看可调用 vs_see]");
+                    } catch (Throwable ignore) { }
+                }
+            }
+        }
+
+        // 2. Shrink verbose tool results older than latest 6 tool calls
+        int seenTools = 0;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null || !"tool".equals(m.optString("role"))) continue;
+            seenTools++;
+            if (seenTools > 6) {
+                String c = m.optString("content", "");
+                if (c.length() > 700) {
+                    try { m.put("content", c.substring(0, 700) + "…[较早步骤详细输出已压缩]"); } catch (Throwable ignore) { }
+                }
+            }
+        }
+
+        // 3. Hard token budget enforcement (trigger at 75% of effective context budget)
+        int limit = Math.max(4096, (int) (budgetTokens * 0.75));
+        int est = estimateMessagesTokens(messages);
+        if (!compressOn || est <= limit || messages.length() <= 6) return;
+
+        // Keep index 0 (system) + anchor user message + tail messages; fold middle into one structured summary note
+        int keepHead = Math.min(2, messages.length());
+        int keepTail = Math.min(8, messages.length() - keepHead);
+        // Never split an assistant(tool_calls) away from its tool messages
+        int tailStart = messages.length() - keepTail;
+        while (tailStart > keepHead && "tool".equals(messages.optJSONObject(tailStart).optString("role"))) {
+            tailStart--;
+        }
+        if (tailStart <= keepHead + 1) return;
+
+        StringBuilder folded = new StringBuilder("[较早执行步骤已自动压缩，共折叠 " + (tailStart - keepHead) + " 条消息]\n");
+        for (int i = keepHead; i < tailStart; i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            String r = m.optString("role", "");
+            if ("assistant".equals(r) && m.has("tool_calls")) {
+                JSONArray tcs = m.optJSONArray("tool_calls");
+                if (tcs != null) {
+                    for (int k = 0; k < tcs.length(); k++) {
+                        JSONObject fn = tcs.optJSONObject(k) != null ? tcs.optJSONObject(k).optJSONObject("function") : null;
+                        if (fn != null) {
+                            folded.append("- 调用 ").append(fn.optString("name"))
+                                    .append("(").append(cut(fn.optString("arguments", ""), 80)).append(")\n");
+                        }
+                    }
+                }
+            } else if ("tool".equals(r)) {
+                folded.append("  → ").append(cut(m.optString("content", "").replace('\n', ' '), 140)).append("\n");
+            } else {
+                folded.append("- ").append(r).append(": ").append(cut(contentToPlain(m.opt("content")).replace('\n', ' '), 160)).append("\n");
+            }
+            if (folded.length() > 3600) {
+                folded.append("…(更多较早步骤略)\n");
+                break;
+            }
+        }
+
+        try {
+            JSONArray rebuilt = new JSONArray();
+            for (int i = 0; i < keepHead; i++) rebuilt.put(messages.get(i));
+            rebuilt.put(msg("user", folded.toString()));
+            for (int i = tailStart; i < messages.length(); i++) rebuilt.put(messages.get(i));
+            // Mutate messages in place
+            while (messages.length() > 0) messages.remove(messages.length() - 1);
+            for (int i = 0; i < rebuilt.length(); i++) messages.put(rebuilt.get(i));
+            Log.i(TAG, "compacted loop messages: " + est + "tok -> " + estimateMessagesTokens(messages) + "tok (limit=" + budgetTokens + ")");
+        } catch (Throwable ignore) { }
+    }
+
+    /** 纯文本模型不支持 image_url 时的无痛降级：把全部多模态消息扁平化为纯文本。 */
+    private static void flattenAllImagesToText(JSONArray messages) {
+        for (int i = 0; i < messages.length(); i++) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m == null) continue;
+            Object c = m.opt("content");
+            if (!(c instanceof JSONArray)) continue;
+            try {
+                m.put("content", contentToPlain(c) + "\n[当前模型不支持直接看图，已降级为纯文本模式]");
+            } catch (Throwable ignore) { }
+        }
+    }
+
+    private static String contentToPlain(Object c) {
+        if (c == null) return "";
+        if (c instanceof String) return (String) c;
+        if (c instanceof JSONArray) {
+            JSONArray a = (JSONArray) c;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o == null) continue;
+                if ("text".equals(o.optString("type"))) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(o.optString("text", ""));
+                }
+            }
+            return sb.toString();
+        }
+        return String.valueOf(c);
+    }
+
+    // ---------------- 上游 agent：流式 + 详细步骤 + 视觉识别 + 工具循环 ----------------
+
+    private static String agentStream(final Context ctx, String cid, UserTurn userTurn, DeltaSink sink) throws Exception {
+        JSONObject c = CfgClient.get(ctx);
+        String base = Store.str(c, Store.K_BASE_URL, "").trim();
+        String key = Store.str(c, Store.K_API_KEY, "").trim();
+        String model = Store.str(c, Store.K_MODEL, "").trim();
+        if (model.isEmpty()) model = Store.str(c, Store.K_THIRD_MODEL, "").trim();
+        if (model.isEmpty()) model = "deepseek";
+        if (base.isEmpty()) return "（未配置 base_url，无法调用上游 API）";
+        String url = base.endsWith("/") ? base : base + "/";
+        if (url.endsWith("/v1/")) url += "chat/completions";
+        else if (url.endsWith("/v1")) url += "/chat/completions";
+        else url += "v1/chat/completions";
+
+        int maxRounds = 32;
+        try {
+            int v = Integer.parseInt(Store.str(c, "relay_max_rounds", "32").trim());
+            if (v > 0 && v <= 80) maxRounds = v;
+        } catch (Throwable ignore) { }
+
+        String thinkLevel = Store.str(c, Store.K_THINK, "follow").trim().toLowerCase(Locale.US);
+        boolean allowReasoning = !"off".equals(thinkLevel);
+        boolean compressOn = Store.bool(c, Store.K_CTX_COMPRESS, true);
+        int ctxBudget = effectiveCtxBudget(c, model);
+        Log.i(TAG, "agentStream cid=" + cid + " model=" + model + " think=" + thinkLevel
+                + " ctxBudget=" + ctxBudget + " compress=" + compressOn);
+
+        SessionState session = sessionLoad(ctx, cid);
+        boolean isFreshChat;
+        synchronized (LOCK) {
+            isFreshChat = session.messages.isEmpty() && (session.summary == null || session.summary.trim().isEmpty());
+        }
+        if (!isFreshChat) {
+            compactSessionHistoryIfNeeded(ctx, cid, session, url, key, model, ctxBudget, compressOn, allowReasoning, sink);
+        }
+
+        JSONArray messages = new JSONArray();
+        boolean useCustomImg = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true)
+                && !Store.str(c, Store.K_IMAGE_KEY, "").trim().isEmpty();
+        boolean useCustomSearch = Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true)
+                && !Store.str(c, Store.K_SEARCH_KEY, "").trim().isEmpty();
+        messages.put(msg("system", buildSystemPrompt(useCustomImg, useCustomSearch, ctxBudget)));
+
+        appendSessionHistory(messages, session, ctxBudget);
+
+        // Build current user message (multimodal if user uploaded images)
+        String userPromptText = userTurn.displayText;
+        if (isFreshChat) {
+            userPromptText = "[新对话开始：请仅专注本次用户需求，不要沿用任何其他无关话题；若独立显示上残留其他 App，请直接用 vs_open 打开本任务目标应用]\n\n"
+                    + userPromptText;
+        }
+        if (userTurn.imageDataUrls.isEmpty()) {
+            messages.put(msg("user", userPromptText));
+        } else {
+            messages.put(buildMultimodalUserMsg(userPromptText, userTurn.imageDataUrls));
+        }
+
+        String finalAnswer = "";
+        String prevSig = "";
+        int[] reasoningDowngrade = new int[]{0};
+        boolean[] visionDisabled = new boolean[]{false};
+        boolean[] hadPriorReasoning = new boolean[]{false};
+        int stepNo = 0;
+
+        try {
+            for (int round = 0; round < maxRounds; round++) {
+                ctxBudget = effectiveCtxBudget(c, model);
+                compactLoopMessages(messages, ctxBudget, compressOn);
+                if (visionDisabled[0]) flattenAllImagesToText(messages);
+
+                JSONObject reqBody = new JSONObject();
+                reqBody.put("model", model);
+                reqBody.put("messages", messages);
+                reqBody.put("tools", toolDefs(useCustomImg, useCustomSearch));
+                reqBody.put("tool_choice", "auto");
+                reqBody.put("stream", true);
+
+                StringBuilder content = new StringBuilder();
+                Map<Integer, String[]> calls = new HashMap<Integer, String[]>();
+                String httpErr = streamUpstreamWithRetry(
+                        url, key, model, reqBody, messages, ctxBudget, compressOn,
+                        thinkLevel, reasoningDowngrade, visionDisabled,
+                        allowReasoning, true, hadPriorReasoning,
+                        content, calls, sink, round);
+                if (httpErr != null) {
+                    if (content.length() > 0) {
+                        finalAnswer = content.toString();
+                        break;
+                    }
+                    return httpErr;
+                }
+
+                if (calls.isEmpty()) { finalAnswer = content.toString(); break; }
+
+                StringBuilder sig = new StringBuilder();
+                List<Integer> keys = new ArrayList<Integer>(calls.keySet());
+                Collections.sort(keys);
+                for (Integer k : keys) { String[] cur = calls.get(k); sig.append(cur[1]).append('|').append(cur[2]).append(';'); }
+                String sigStr = sig.toString();
+                if (sigStr.equals(prevSig)) { break; }
+                prevSig = sigStr;
+
+                JSONArray tcArr = new JSONArray();
+                for (Integer k : keys) {
+                    String[] cur = calls.get(k);
+                    JSONObject fnObj = new JSONObject();
+                    fnObj.put("name", cur[1]);
+                    fnObj.put("arguments", cur[2].isEmpty() ? "{}" : cur[2]);
+                    JSONObject tc = new JSONObject();
+                    tc.put("id", cur[0].isEmpty() ? ("call_" + round + "_" + k) : cur[0]);
+                    tc.put("type", "function");
+                    tc.put("function", fnObj);
+                    tcArr.put(tc);
+                }
+                JSONObject am = new JSONObject();
+                am.put("role", "assistant");
+                am.put("content", content.toString());
+                am.put("tool_calls", tcArr);
+                messages.put(am);
+
+                // Collect screenshots from any vs_see in this round; append as multimodal vision message AFTER all tool messages
+                List<JSONObject> pendingVisionShots = new ArrayList<JSONObject>();
+
+                for (Integer k : keys) {
+                    stepNo++;
+                    String[] cur = calls.get(k);
+                    String name = cur[1];
+                    String args = cur[2].isEmpty() ? "{}" : cur[2];
+                    String tcid = cur[0].isEmpty() ? ("call_" + round + "_" + k) : cur[0];
+                    long st0 = SystemClock.uptimeMillis();
+                    String rawOut = execTool(ctx, name, args);
+                    long elapsedMs = SystemClock.uptimeMillis() - st0;
+
+                    int usedSlot = parseSlotFromArgs(args);
+                    VsScreen.Slot slotObj = VsScreen.getSlot(usedSlot);
+                    int effSlot = slotObj != null ? slotObj.slot : usedSlot;
+                    int effDisp = slotObj != null ? slotObj.activeDisplay() : -1;
+                    String activeApp = (slotObj != null && slotObj.lastPkg != null) ? slotObj.lastPkg : "";
+
+                    String stepTitle = buildStepDisplayName(stepNo, name, args);
+                    String detailedToolJson = buildDetailedStepPayload(stepNo, name, stepTitle, args, rawOut, effSlot, effDisp, activeApp, elapsedMs);
+                    Log.i(TAG, "step#" + stepNo + " " + name + " " + cut(args, 90) + " (" + elapsedMs + "ms) -> " + cut(rawOut, 140));
+
+                    try {
+                        sink.tool(tcid, name, stepTitle, formatArgsForUi(args), cut(detailedToolJson, 2200));
+                    } catch (Throwable ignore) { }
+
+                    JSONObject tm = new JSONObject();
+                    tm.put("role", "tool");
+                    tm.put("tool_call_id", tcid);
+                    tm.put("content", cut(detailedToolJson, 8000));
+                    messages.put(tm);
+
+                    // Attach real screenshot image (with 0.1~0.9 normalized coordinate grid ruler) for visual recognition!
+                    if ("vs_see".equals(name) && !visionDisabled[0]) {
+                        try {
+                            JSONObject ro = new JSONObject(rawOut);
+                            if (ro.optBoolean("ok", false)) {
+                                String imgPath = ro.optString("path", "");
+                                String dataUrl = encodeScreenshotAsJpegDataUrl(imgPath, 1080, 86, true);
+                                if (dataUrl != null) {
+                                    JSONObject vi = new JSONObject();
+                                    vi.put("step", stepNo);
+                                    vi.put("slot", ro.optInt("slot", effSlot));
+                                    vi.put("displayId", ro.optInt("displayId", effDisp));
+                                    vi.put("activeApp", activeApp);
+                                    vi.put("screenW", ro.optInt("screenW", 1200));
+                                    vi.put("screenH", ro.optInt("screenH", 2670));
+                                    vi.put("path", imgPath);
+                                    vi.put("dataUrl", dataUrl);
+                                    pendingVisionShots.add(vi);
+                                }
+                            }
+                        } catch (Throwable vt) {
+                            Log.w(TAG, "vision encode err: " + vt);
+                        }
+                    }
+                }
+
+                // Append vision image message(s) after ALL tool responses of this assistant turn (valid OpenAI message order)
+                for (int viIdx = 0; viIdx < pendingVisionShots.size(); viIdx++) {
+                    JSONObject vi = pendingVisionShots.get(viIdx);
+                    String cap = "[步骤 #" + vi.optInt("step") + " 实时屏幕截图（含 0.1~0.9 坐标标尺）] 槽位=" + vi.optInt("slot")
+                            + " displayId=" + vi.optInt("displayId")
+                            + " 当前应用=" + vi.optString("activeApp")
+                            + " 原始分辨率=" + vi.optInt("screenW") + "x" + vi.optInt("screenH")
+                            + " 文件路径=" + vi.optString("path")
+                            + "\n请直接视觉识别图中的文字、表格、下拉框与复选框（如「放大」可显示完整课程名与教师）。"
+                            + "图上已叠加 0.1~0.9 青色坐标网格（顶部为 fx、左右两侧为 fy，橙色短线为 0.05 刻度）：若目标不在 vs_nodes 中，直接照标尺读出精确到 0.01 的 fx/fy 传给 vs_tap，一步命中！";
+                    messages.put(buildMultimodalUserMsg(cap, Collections.singletonList(vi.optString("dataUrl"))));
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "agentStream err: " + t);
+            if (finalAnswer.isEmpty()) throw t;
+        }
+
+        if (finalAnswer == null || finalAnswer.isEmpty()) {
+            try {
+                compactLoopMessages(messages, ctxBudget, compressOn);
+                JSONArray msgs2 = new JSONArray();
+                for (int i = 0; i < messages.length(); i++) msgs2.put(messages.get(i));
+                msgs2.put(msg("user", "请根据以上全部操作与视觉识别结果，直接用清晰中文整理并回答用户的问题，不要再调用工具。"));
+                JSONObject rb = new JSONObject();
+                rb.put("model", model); rb.put("messages", msgs2); rb.put("stream", true);
+                StringBuilder sum = new StringBuilder();
+                Map<Integer, String[]> ignoredCalls = new HashMap<Integer, String[]>();
+                streamUpstreamWithRetry(
+                        url, key, model, rb, msgs2, ctxBudget, compressOn,
+                        thinkLevel, reasoningDowngrade, visionDisabled,
+                        allowReasoning, false, hadPriorReasoning,
+                        sum, ignoredCalls, sink, -1);
+                finalAnswer = sum.toString();
+            } catch (Throwable t) {
+                Log.w(TAG, "summary err: " + t);
+            }
+        }
+
+        if (finalAnswer != null && !finalAnswer.trim().isEmpty()) {
+            synchronized (LOCK) {
+                try {
+                    session.messages.add(msg("user", cut(userTurn.displayText, HIST_MSG_MAX_CHARS)));
+                    session.messages.add(msg("assistant", cut(finalAnswer, HIST_MSG_MAX_CHARS)));
+                    while (session.messages.size() > HIST_MAX_MSGS) session.messages.remove(0);
+                    session.updatedAt = System.currentTimeMillis();
+                } catch (Throwable ignore) { }
+            }
+            persistSessions(ctx);
+        }
+        return finalAnswer;
+    }
+
+    private static JSONObject buildMultimodalUserMsg(String text, List<String> dataUrls) throws Exception {
+        JSONArray parts = new JSONArray();
+        JSONObject tp = new JSONObject();
+        tp.put("type", "text");
+        tp.put("text", text == null ? "" : text);
+        parts.put(tp);
+        for (int i = 0; i < dataUrls.size(); i++) {
+            String u = dataUrls.get(i);
+            if (u == null || u.isEmpty()) continue;
+            JSONObject iu = new JSONObject();
+            iu.put("url", u);
+            iu.put("detail", "high");
+            JSONObject ip = new JSONObject();
+            ip.put("type", "image_url");
+            ip.put("image_url", iu);
+            parts.put(ip);
+        }
+        JSONObject m = new JSONObject();
+        m.put("role", "user");
+        m.put("content", parts);
+        return m;
+    }
+
+    /** 把本地 PNG/JPG 缩放到不超过 maxWidth（默认 1080px）并编成 data:image/jpeg;base64,...；drawGrid=true 时仅在内存副本叠加 0.1~0.9 坐标标尺。 */
+    private static String encodeScreenshotAsJpegDataUrl(String path, int maxWidth, int quality, boolean drawGrid) {
+        if (path == null || path.isEmpty()) return null;
+        Bitmap src = null;
+        Bitmap scaled = null;
+        Bitmap mutable = null;
+        try {
+            File f = new File(path);
+            if (!f.exists() || !f.canRead()) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inPreferredConfig = drawGrid ? Bitmap.Config.ARGB_8888 : Bitmap.Config.RGB_565;
+            src = BitmapFactory.decodeFile(path, opts);
+            if (src == null) return null;
+            int w = src.getWidth();
+            int h = src.getHeight();
+            Bitmap out = src;
+            if (w > maxWidth && maxWidth > 0) {
+                int nh = Math.max(1, Math.round((float) h * maxWidth / (float) w));
+                scaled = Bitmap.createScaledBitmap(src, maxWidth, nh, true);
+                out = scaled;
+            }
+            if (drawGrid) {
+                if (!out.isMutable() || out.getConfig() != Bitmap.Config.ARGB_8888) {
+                    mutable = out.copy(Bitmap.Config.ARGB_8888, true);
+                    out = mutable;
+                }
+                drawCoordinateRuler(out);
+            }
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            out.compress(Bitmap.CompressFormat.JPEG, quality, bo);
+            byte[] jpeg = bo.toByteArray();
+            Log.i(TAG, "vision jpeg " + out.getWidth() + "x" + out.getHeight() + " grid=" + drawGrid + " bytes=" + jpeg.length);
+            return "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP);
+        } catch (Throwable t) {
+            Log.w(TAG, "encodeScreenshot err: " + t);
+            return null;
+        } finally {
+            if (mutable != null && mutable != scaled && mutable != src) try { mutable.recycle(); } catch (Throwable ignore) { }
+            if (scaled != null && scaled != src) try { scaled.recycle(); } catch (Throwable ignore) { }
+            if (src != null) try { src.recycle(); } catch (Throwable ignore) { }
+        }
+    }
+
+    private static void drawCoordinateRuler(Bitmap bmp) {
+        if (bmp == null || !bmp.isMutable()) return;
+        int w = bmp.getWidth();
+        int h = bmp.getHeight();
+        if (w < 200 || h < 200) return;
+        Canvas cv = new Canvas(bmp);
+
+        Paint linePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        linePaint.setStyle(Paint.Style.STROKE);
+        linePaint.setStrokeWidth(Math.max(1.2f, w / 850f));
+        linePaint.setColor(0x5200B8D4);
+
+        Paint minorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        minorPaint.setStyle(Paint.Style.STROKE);
+        minorPaint.setStrokeWidth(Math.max(1.5f, w / 700f));
+        minorPaint.setColor(0x99FF7043);
+
+        Paint pillBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        pillBg.setStyle(Paint.Style.FILL);
+        pillBg.setColor(0xBA111622);
+
+        Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        txtPaint.setColor(0xFF00F0FF);
+        float ts = Math.max(16f, w * 0.019f);
+        txtPaint.setTextSize(ts);
+        txtPaint.setFakeBoldText(true);
+        txtPaint.setTextAlign(Paint.Align.CENTER);
+
+        Paint.FontMetrics fm = txtPaint.getFontMetrics();
+        float txtH = fm.descent - fm.ascent;
+        float padX = ts * 0.34f;
+        float padY = ts * 0.16f;
+
+        for (int i = 1; i <= 9; i++) {
+            float x = w * (i / 10f);
+            cv.drawLine(x, 0, x, h, linePaint);
+            String lb = "0." + i;
+            float bw = txtPaint.measureText(lb) + padX * 2f;
+            float bh = txtH + padY * 2f;
+            RectF r = new RectF(x - bw / 2f, 4f, x + bw / 2f, 4f + bh);
+            cv.drawRoundRect(r, 6f, 6f, pillBg);
+            cv.drawText(lb, x, r.top + padY - fm.ascent, txtPaint);
+        }
+        for (int i = 1; i <= 19; i += 2) {
+            float x = w * (i / 20f);
+            cv.drawLine(x, 0, x, ts * 0.85f, minorPaint);
+        }
+
+        for (int i = 1; i <= 9; i++) {
+            float y = h * (i / 10f);
+            cv.drawLine(0, y, w, y, linePaint);
+            String lb = "0." + i;
+            float bw = txtPaint.measureText(lb) + padX * 2f;
+            float bh = txtH + padY * 2f;
+            RectF rl = new RectF(4f, y - bh / 2f, 4f + bw, y + bh / 2f);
+            cv.drawRoundRect(rl, 6f, 6f, pillBg);
+            cv.drawText(lb, rl.centerX(), rl.top + padY - fm.ascent, txtPaint);
+            RectF rr = new RectF(w - 4f - bw, y - bh / 2f, w - 4f, y + bh / 2f);
+            cv.drawRoundRect(rr, 6f, 6f, pillBg);
+            cv.drawText(lb, rr.centerX(), rr.top + padY - fm.ascent, txtPaint);
+        }
+        for (int i = 1; i <= 19; i += 2) {
+            float y = h * (i / 20f);
+            cv.drawLine(0, y, ts * 0.85f, y, minorPaint);
+            cv.drawLine(w - ts * 0.85f, y, w, y, minorPaint);
+        }
+    }
+
+    private static String buildStepDisplayName(int stepNo, String name, String argsJson) {
+        String base = friendlyName(name);
+        String sum = "";
+        try {
+            JSONObject o = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            if ("vs_swipe".equals(name)) {
+                double y1 = o.optDouble("fy1", 0.5);
+                double y2 = o.optDouble("fy2", 0.5);
+                sum = (y1 - y2 > 0.08) ? "向下浏览" : ((y2 - y1 > 0.08) ? "向上浏览" : "滑动翻页");
+            } else if ("vs_tap".equals(name)) {
+                String t = o.optString("text", "").trim();
+                if (!t.isEmpty()) sum = cut(t, 16);
+                else if (o.has("fx") && o.has("fy")) {
+                    sum = String.format(Locale.US, "坐标(%.2f,%.2f)", o.optDouble("fx", 0), o.optDouble("fy", 0));
+                } else if (o.has("x") && o.has("y")) {
+                    sum = "坐标(" + o.optInt("x", 0) + "," + o.optInt("y", 0) + ")";
+                }
+            } else {
+                String[] keys = {"app", "path", "query", "prompt", "cmd", "text", "key", "dir"};
+                for (String k : keys) {
+                    String v = o.optString(k, "").trim();
+                    if (!v.isEmpty()) { sum = cut(v, 18); break; }
+                }
+                if (sum.isEmpty() && o.has("slot")) {
+                    String sl = o.optString("slot", "").trim();
+                    if (!sl.isEmpty() && !"1".equals(sl) && !"0".equals(sl)) sum = "槽位" + sl;
+                }
+            }
+        } catch (Throwable ignore) { }
+        return sum.isEmpty() ? ("步骤 #" + stepNo + " · " + base) : ("步骤 #" + stepNo + " · " + base + " · " + sum);
+    }
+
+    private static String formatArgsForUi(String argsJson) {
+        try {
+            JSONObject o = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            return o.toString(2);
+        } catch (Throwable ignore) {
+            return argsJson == null ? "{}" : argsJson;
+        }
+    }
+
+    private static String buildDetailedStepPayload(
+            int stepNo, String toolName, String actionTitle, String argsJson, String rawOut,
+            int slot, int displayId, String activeApp, long elapsedMs) {
+        try {
+            JSONObject env = new JSONObject();
+            env.put("step", stepNo);
+            env.put("tool", toolName);
+            env.put("action", actionTitle);
+            if (slot > 0) env.put("slot", slot);
+            if (displayId >= 0) env.put("displayId", displayId);
+            if (activeApp != null && !activeApp.isEmpty()) env.put("activeApp", activeApp);
+            env.put("elapsedMs", elapsedMs);
+            try {
+                JSONObject parsedArgs = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+                if (parsedArgs.length() > 0) env.put("params", parsedArgs);
+            } catch (Throwable ignore) { }
+            if (rawOut != null && rawOut.trim().startsWith("{")) {
+                try {
+                    JSONObject parsedOut = new JSONObject(rawOut);
+                    env.put("ok", parsedOut.optBoolean("ok", true));
+                    env.put("result", parsedOut);
+                    return env.toString();
+                } catch (Throwable ignore) { }
+            }
+            env.put("ok", true);
+            env.put("result", rawOut == null ? "" : rawOut);
+            return env.toString();
+        } catch (Throwable t) {
+            return rawOut == null ? "{}" : rawOut;
+        }
+    }
+
+    private static int parseSlotFromArgs(String argsJson) {
+        try {
+            JSONObject a = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            return parseSlotArg(a);
+        } catch (Throwable ignore) {
+            return parseSlotArg(null);
+        }
+    }
+
+    // ---------------- reasoning_effort 与抗超时/超上下文重试流式请求 ----------------
+
+    private static String applyThinkingParam(JSONObject reqBody, String thinkLevel, int downgradeMode) {
+        reqBody.remove("reasoning_effort");
+        if (downgradeMode >= 3 || thinkLevel == null || thinkLevel.isEmpty() || "follow".equals(thinkLevel)) {
+            return null;
+        }
+        String eff = null;
+        if ("off".equals(thinkLevel)) {
+            eff = downgradeMode == 0 ? "none" : null;
+        } else if ("low".equals(thinkLevel)) {
+            eff = "low";
+        } else if ("medium".equals(thinkLevel)) {
+            eff = "medium";
+        } else if ("high".equals(thinkLevel)) {
+            eff = "high";
+        } else if ("max".equals(thinkLevel)) {
+            if (downgradeMode == 0) eff = "max";
+            else if (downgradeMode == 1) eff = "xhigh";
+            else eff = "high";
+        }
+        if (eff != null) {
+            try { reqBody.put("reasoning_effort", eff); } catch (Throwable ignore) { }
+        }
+        return eff;
+    }
+
+    private static boolean isReasoningParamError(String err) {
+        if (err == null || err.isEmpty()) return false;
+        String low = err.toLowerCase(Locale.US);
+        return low.contains("reasoning_effort") || low.contains("reasoning")
+                || low.contains("xhigh") || low.contains("thinking");
+    }
+
+    private static String streamUpstreamWithRetry(
+            String url, String key, String model, JSONObject reqBody, JSONArray liveMessages,
+            int ctxBudget, boolean compressOn,
+            String thinkLevel, int[] reasoningDowngrade, boolean[] visionDisabled,
+            boolean allowReasoning, boolean toolMode, boolean[] hadPriorReasoning,
+            StringBuilder content, Map<Integer, String[]> calls,
+            DeltaSink sink, int round) throws Exception {
+        Throwable lastErr = null;
+        for (int attempt = 1; attempt <= UPSTREAM_MAX_ATTEMPTS; attempt++) {
+            HttpURLConnection conn = null;
+            boolean emittedAny = false;
+            boolean emittedReasoning = false;
+            boolean flushedToDelta = !toolMode;
+            StringBuilder pendingContent = new StringBuilder();
+            StringBuilder rBuf = new StringBuilder();
+            StringBuilder dBuf = new StringBuilder();
+            long lastRFlush = SystemClock.uptimeMillis();
+            long lastDFlush = lastRFlush;
+            long t0 = lastRFlush;
+            int roundReasonUiChars = 0;
+            boolean roundReasonCapped = false;
+            final int maxReasonUiChars = (toolMode && round > 0) ? 720 : 2400;
+            String sentEffort = applyThinkingParam(reqBody, thinkLevel, reasoningDowngrade[0]);
+            if (attempt == 1 && round == 0) {
+                Log.i(TAG, "upstream model=" + model + " reasoning_effort=" + sentEffort
+                        + " estTokens=" + estimateMessagesTokens(liveMessages) + "/" + ctxBudget);
+            }
+            byte[] bodyBytes = reqBody.toString().getBytes("UTF-8");
+            try {
+                content.setLength(0);
+                calls.clear();
+                conn = (HttpURLConnection) new URL(url).openConnection();
+                conn.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
+                conn.setUseCaches(false);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Accept", "text/event-stream");
+                conn.setRequestProperty("Connection", "close");
+                conn.setFixedLengthStreamingMode(bodyBytes.length);
+                if (!key.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + key);
+                OutputStream os = conn.getOutputStream();
+                os.write(bodyBytes);
+                os.flush();
+                os.close();
+
+                int code = conn.getResponseCode();
+                InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                if (code >= 400) {
+                    String err = readAll(in);
+                    conn.disconnect();
+                    conn = null;
+
+                    // 1) 上下文超长：自动学习模型真实上限 -> 立即压缩 -> 重试
+                    if (code == 400 && isContextLengthError(err) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                        int parsedMax = parseContextLimitFromError(err);
+                        int newCap = parsedMax > 0 ? parsedMax : Math.max(8192, ctxBudget / 2);
+                        RUNTIME_MODEL_MAX_CTX.put(model.trim().toLowerCase(Locale.US), Integer.valueOf(newCap));
+                        compactLoopMessages(liveMessages, newCap, true);
+                        reqBody.put("messages", liveMessages);
+                        Log.w(TAG, "context limit hit, adapted model cap=" + newCap + " and compacted");
+                        if (allowReasoning) {
+                            sink.reasoning("检测到模型上下文上限（" + (newCap / 1024) + "K），已自动压缩上下文并重试…\n");
+                            hadPriorReasoning[0] = true;
+                        }
+                        continue;
+                    }
+                    // 2) 纯文本模型拒收 image_url：自动降级为纯文本并重试
+                    if (code == 400 && !visionDisabled[0] && isVisionUnsupportedError(err) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                        visionDisabled[0] = true;
+                        flattenAllImagesToText(liveMessages);
+                        reqBody.put("messages", liveMessages);
+                        Log.w(TAG, "model rejected image_url, downgraded to text-only");
+                        continue;
+                    }
+                    // 3) reasoning_effort 参数降级
+                    if (code == 400 && reasoningDowngrade[0] < 3 && isReasoningParamError(err) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                        reasoningDowngrade[0]++;
+                        Log.w(TAG, "reasoning_effort rejected HTTP 400, downgrade=" + reasoningDowngrade[0]);
+                        continue;
+                    }
+                    if (isRetryableHttp(code) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                        Log.w(TAG, "upstream HTTP " + code + " round=" + round + " attempt=" + attempt + ", retrying");
+                        if (allowReasoning) {
+                            sink.reasoning("上游繁忙（HTTP " + code + "），正在自动重试（第 " + (attempt + 1) + " 次）…\n");
+                            hadPriorReasoning[0] = true;
+                        }
+                        sleepQuiet(attempt * 1200L);
+                        continue;
+                    }
+                    return "（上游 HTTP " + code + "：" + cut(err, 300) + "）";
+                }
+
+                BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.isEmpty() || line.startsWith(":")) continue;
+                    if (!line.startsWith("data:")) continue;
+                    String data = line.substring(5).trim();
+                    if ("[DONE]".equals(data)) break;
+                    JSONObject obj;
+                    try { obj = new JSONObject(data); } catch (Throwable ignore) { continue; }
+                    JSONArray ch = obj.optJSONArray("choices");
+                    if (ch == null || ch.length() == 0) continue;
+                    JSONObject delta = ch.getJSONObject(0).optJSONObject("delta");
+                    if (delta == null) continue;
+                    String dreason = delta.isNull("reasoning_content") ? "" : delta.optString("reasoning_content", "");
+                    if ((dreason == null || dreason.isEmpty()) && !delta.isNull("reasoning")) {
+                        dreason = delta.optString("reasoning", "");
+                    }
+                    if (allowReasoning && dreason != null && dreason.length() > 0 && calls.isEmpty()) {
+                        if (!roundReasonCapped) {
+                            if (!emittedReasoning && hadPriorReasoning[0]) rBuf.append("\n\n");
+                            int remain = maxReasonUiChars - roundReasonUiChars;
+                            if (remain <= 0) {
+                                rBuf.append("…");
+                                roundReasonCapped = true;
+                            } else if (dreason.length() > remain) {
+                                rBuf.append(dreason.substring(0, remain)).append("…");
+                                roundReasonUiChars = maxReasonUiChars;
+                                roundReasonCapped = true;
+                            } else {
+                                rBuf.append(dreason);
+                                roundReasonUiChars += dreason.length();
+                            }
+                            emittedReasoning = true;
+                            hadPriorReasoning[0] = true;
+                            long now = SystemClock.uptimeMillis();
+                            if (rBuf.length() >= 360 || now - lastRFlush >= 900L || roundReasonCapped) {
+                                sink.reasoning(rBuf.toString());
+                                rBuf.setLength(0);
+                                lastRFlush = now;
+                            }
+                        }
+                    }
+                    String dcontent = delta.isNull("content") ? "" : delta.optString("content", "");
+                    if (dcontent != null && dcontent.length() > 0 && calls.isEmpty()) {
+                        if (rBuf.length() > 0) {
+                            sink.reasoning(rBuf.toString());
+                            rBuf.setLength(0);
+                        }
+                        content.append(dcontent);
+                        if (flushedToDelta) {
+                            emittedAny = true;
+                            dBuf.append(dcontent);
+                            long nowD = SystemClock.uptimeMillis();
+                            if (dBuf.length() >= 48 || nowD - lastDFlush >= 140L) {
+                                sink.delta(dBuf.toString());
+                                dBuf.setLength(0);
+                                lastDFlush = nowD;
+                            }
+                        } else {
+                            pendingContent.append(dcontent);
+                            if (pendingContent.length() > TOOL_CONTENT_HOLD_LIMIT) {
+                                flushedToDelta = true;
+                                emittedAny = true;
+                                sink.delta(pendingContent.toString());
+                                pendingContent.setLength(0);
+                                lastDFlush = SystemClock.uptimeMillis();
+                            }
+                        }
+                    }
+                    JSONArray tcs = delta.optJSONArray("tool_calls");
+                    if (tcs != null) {
+                        if (rBuf.length() > 0) {
+                            sink.reasoning(rBuf.toString());
+                            rBuf.setLength(0);
+                        }
+                        if (dBuf.length() > 0) {
+                            sink.delta(dBuf.toString());
+                            dBuf.setLength(0);
+                        }
+                        if (pendingContent.length() > 0) {
+                            if (allowReasoning) {
+                                String note = pendingContent.toString().trim();
+                                if (!note.isEmpty()) {
+                                    sink.reasoning((hadPriorReasoning[0] ? "\n\n" : "") + cut(note, 300));
+                                    hadPriorReasoning[0] = true;
+                                }
+                            }
+                            pendingContent.setLength(0);
+                        }
+                        for (int i = 0; i < tcs.length(); i++) {
+                            JSONObject tc = tcs.getJSONObject(i);
+                            int index = tc.optInt("index", i);
+                            String[] cur = calls.get(index);
+                            if (cur == null) { cur = new String[]{"", "", ""}; calls.put(index, cur); }
+                            if (tc.has("id")) cur[0] = tc.optString("id", cur[0]);
+                            JSONObject fn = tc.optJSONObject("function");
+                            if (fn != null) {
+                                if (fn.has("name") && !fn.isNull("name")) cur[1] = cur[1] + fn.optString("name", "");
+                                if (fn.has("arguments") && !fn.isNull("arguments")) cur[2] = cur[2] + fn.optString("arguments", "");
+                            }
+                        }
+                    }
+                }
+                if (rBuf.length() > 0) { sink.reasoning(rBuf.toString()); rBuf.setLength(0); }
+                if (dBuf.length() > 0) { sink.delta(dBuf.toString()); dBuf.setLength(0); }
+                if (pendingContent.length() > 0) {
+                    if (calls.isEmpty()) {
+                        emittedAny = true;
+                        sink.delta(pendingContent.toString());
+                    } else if (allowReasoning) {
+                        String note = pendingContent.toString().trim();
+                        if (!note.isEmpty()) {
+                            sink.reasoning((hadPriorReasoning[0] ? "\n\n" : "") + cut(note, 300));
+                            hadPriorReasoning[0] = true;
+                        }
+                    }
+                    pendingContent.setLength(0);
+                }
+                br.close();
+                return null;
+            } catch (Throwable t) {
+                lastErr = t;
+                long dt = SystemClock.uptimeMillis() - t0;
+                Log.w(TAG, "upstream err round=" + round + " attempt=" + attempt + "/" + UPSTREAM_MAX_ATTEMPTS
+                        + " dt=" + dt + "ms emitted=" + emittedAny + " bytes=" + bodyBytes.length + " err=" + t);
+                if (emittedAny) return null;
+                if (isRetryableError(t) && attempt < UPSTREAM_MAX_ATTEMPTS) {
+                    if (rBuf.length() > 0) { sink.reasoning(rBuf.toString()); rBuf.setLength(0); }
+                    if (allowReasoning) {
+                        sink.reasoning((emittedReasoning ? "\n" : "") + "上游连接波动，正在自动重试（第 " + (attempt + 1) + " 次）…\n");
+                        hadPriorReasoning[0] = true;
+                    }
+                    sleepQuiet(attempt * 1200L);
+                    continue;
+                }
+                if (t instanceof Exception) throw (Exception) t;
+                throw new IOException(String.valueOf(t), t);
+            } finally {
+                if (conn != null) try { conn.disconnect(); } catch (Throwable ignore) { }
+            }
+        }
+        if (lastErr instanceof Exception) throw (Exception) lastErr;
+        throw new IOException(String.valueOf(lastErr));
+    }
+
+    private static boolean isRetryableHttp(int code) {
+        return code == 408 || code == 429 || code == 502 || code == 503 || code == 504
+                || code == 520 || code == 522 || code == 524;
+    }
+
+    private static boolean isRetryableError(Throwable t) {
+        return t instanceof SocketTimeoutException
+                || t instanceof ConnectException
+                || t instanceof SocketException
+                || t instanceof EOFException
+                || t instanceof SSLException
+                || t instanceof UnknownHostException;
+    }
+
+    private static void sleepQuiet(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException ignore) { }
+    }
+
+    private static void appendSessionHistory(JSONArray out, SessionState session, int budgetTokens) {
+        List<JSONObject> snap;
+        String summary;
+        synchronized (LOCK) {
+            snap = new ArrayList<JSONObject>(session.messages);
+            summary = session.summary == null ? "" : session.summary.trim();
+        }
+        if (!summary.isEmpty()) {
+            try {
+                out.put(msg("system", "【本会话较早上下文摘要（仅限当前对话）】\n" + summary));
+            } catch (Throwable ignore) { }
+        }
+        if (snap.isEmpty()) return;
+        int n = snap.size();
+        int keepMin = Math.min(n, 4);
+        int histBudgetTok = Math.max(4096, (int) (budgetTokens * 0.55));
+        int used = 0;
+        int start = n;
+        for (int i = n - 1; i >= 0; i--) {
+            JSONObject m = snap.get(i);
+            int tok = estimateTokens(cut(m.optString("content", ""), HIST_MSG_MAX_CHARS)) + 12;
+            if (n - i > keepMin && used + tok > histBudgetTok) break;
+            used += tok;
+            start = i;
+        }
+        for (int i = start; i < n; i++) {
+            JSONObject m = snap.get(i);
+            try {
+                String c = m.optString("content", "");
+                if ("assistant".equals(m.optString("role")) && c.trim().isEmpty()) continue;
+                if (c.length() > HIST_MSG_MAX_CHARS) {
+                    JSONObject trimmed = new JSONObject();
+                    trimmed.put("role", m.optString("role", "user"));
+                    trimmed.put("content", c.substring(0, HIST_MSG_MAX_CHARS) + "…");
+                    out.put(trimmed);
+                } else {
+                    out.put(m);
+                }
+            } catch (Throwable ignore) { }
+        }
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        if (in == null) return "";
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[4096];
+        int n;
+        while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+        in.close();
+        return new String(bo.toByteArray(), "UTF-8");
+    }
+
+    private static JSONObject msg(String role, String content) throws Exception {
+        JSONObject m = new JSONObject();
+        m.put("role", role);
+        m.put("content", content);
+        return m;
+    }
+
+    private static String buildSystemPrompt(boolean useCustomImg, boolean useCustomSearch, int ctxBudget) {
+        StringBuilder sb = new StringBuilder(SYSTEM);
+        sb.append("\n当前会话上下文上限约 ").append(ctxBudget / 1024).append("K tokens（超限时自动结构化压缩）。");
+        if (useCustomImg) {
+            sb.append(" 用户要求画图/生图时，调 vs_draw（prompt=画面描述，可带 size），把返回的 path 用 markdown 图片语法 ![图](path) 放进回答。");
+        }
+        if (useCustomSearch) {
+            sb.append(" 需要查实时新闻、价格、天气或公开资料时，调 vs_search（参数 query），基于返回结果作答并附来源链接。");
+        }
+        return sb.toString();
+    }
+
+    private static final String SYSTEM =
+            "你是 Amoo 手机里的个性化智能体助手。优先直接回答；需要真实进入手机 App 操作界面、翻查信息或点击按钮时，" +
+            "使用手机独立显示工具完成（支持最多 4 个并行槽位 slot=1..4）。\n" +
+            "手机操作工具：\n" +
+            "- vs_open(app, slot?)：按应用名或包名打开应用；\n" +
+            "- vs_nodes(slot?)：读取当前界面控件树（文字、desc 与 bounds 坐标）；\n" +
+            "- vs_see(slot?)：截取实时画面并直接发送给你进行【视觉识别】！遇到 WebView 表格/图片/控件树节点不全（如课表、教务网页、下拉菜单、图表）时，务必调用 vs_see 看图识别全部文字，并可从图上定位坐标；\n" +
+            "- vs_tap(text?, fx?, fy?, x?, y?, slot?)：优先传 text 按控件文字/描述点击；当 WebView/自定义元素不在控件树中时，传比例坐标 fx/fy（0..1）或像素坐标 x/y 直接点击图上位置；\n" +
+            "- vs_swipe(fx1, fy1, fx2, fy2, slot?)：滑动列表或下拉菜单；\n" +
+            "- vs_type(text, slot?)：向当前输入框输入文字；vs_key(key, slot?)：发送 back/enter/home 按键；\n" +
+            "- vs_list / vs_switch / vs_close / vs_cmd（备用口令，支持 检查root / 列出应用 / back 等）。\n" +
+            "个性化知识库与上传路径规则（根目录固定为 /storage/emulated/0/LLM/ ）：\n" +
+            "- 工具：kb_list、kb_read、kb_write、kb_append、kb_edit、kb_search、kb_delete，所有返回均包含 kb_root、rel_path 与 abs_path；\n" +
+            "- 目录归属：me/（个人画像/偏好）、memory/（长期记忆/事实/daily）、apps/（各 App 路径与经验）、skills/（可复用技能）、tasks/（流程与日志）、uploads/（用户上传文件与图片，绝对路径 /storage/emulated/0/LLM/uploads/...）、scratch/（临时草稿）；\n" +
+            "- 严格按需查知识库：只检索与【当前用户任务直接相关】的条目，切勿在无关任务中去翻阅其他 App（如购物/账单）的文档或沿用旧话题；\n" +
+            "- 当你首次摸清一个新 App 的可用入口路径（如教务课表等）或用户新偏好时，可在任务完成前后按 RULES.md 用 kb_write/kb_append 沉淀经验到 apps/<app>.md（严禁写入任何密码、PIN、API Key、Token 或验证码）。\n" +
+            "核心执行原则：\n" +
+            "1. 严格聚焦用户本轮指令：如果用户给出了明确操作路径（如「某App-菜单A-入口B-页面C-选第17周」），直接打开目标 App 一步步落实，不要半途换去无关 App；\n" +
+            "2. 控件树与视觉标尺结合：每次打开新页面优先用 vs_nodes 确认已有文字控件（能用 vs_tap(text=...) 命中时绝不盲猜坐标）；遇到 WebView 表格/下拉框/小复选框不在 vs_nodes 时，调用 vs_see 看图——图上已画 0.1~0.9 青色网格标尺（顶部 fx、左右 fy），直接照标尺读出精确到 0.01 的 fx/fy 传给 vs_tap 一步命中！若表格单元格未显示课程全称/教师，注意查看页面上方是否有「放大」「详情」等开关并点击展开；\n" +
+            "3. 弹窗/广告先关闭或跳过；若页面刚点开还在加载，可用 vs_see 或 vs_nodes 再看一次确认加载完成；\n" +
+            "4. 调用工具前不要输出正文过渡语或英文草稿，直接调工具；拿齐真实结果后用清晰结构化中文直接答复用户，不提「虚拟屏」或内部工具名。";
+
+    // ---------------- tools ----------------
+
+    private static JSONObject tool(String name, String desc, JSONObject props, String[] required) throws Exception {
+        JSONObject fn = new JSONObject();
+        fn.put("name", name);
+        fn.put("description", desc);
+        JSONObject params = new JSONObject();
+        params.put("type", "object");
+        params.put("properties", props);
+        JSONArray req = new JSONArray();
+        for (String r : required) req.put(r);
+        params.put("required", req);
+        fn.put("parameters", params);
+        JSONObject t = new JSONObject();
+        t.put("type", "function");
+        t.put("function", fn);
+        return t;
+    }
+
+    private static JSONObject prop(String desc) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("type", "string");
+        p.put("description", desc);
+        return p;
+    }
+
+    private static JSONArray toolDefs(boolean useCustomImg, boolean useCustomSearch) throws Exception {
+        JSONArray a = new JSONArray();
+        JSONObject op = new JSONObject();
+        op.put("app", prop("应用名或包名，如 微信 / 淘宝 / 日历 / 设置"));
+        op.put("slot", prop("可选：独立显示槽位 1..4，不填则用当前默认槽位"));
+        a.put(tool("vs_open", "打开手机上的应用（应用名或包名，支持多槽位并行）", op, new String[]{"app"}));
+
+        a.put(tool("vs_list", "列出当前所有运行中的独立显示槽位与任务", new JSONObject(), new String[]{}));
+
+        JSONObject swp = new JSONObject();
+        swp.put("slot", prop("要切换到的槽位号 1..4"));
+        a.put(tool("vs_switch", "切换当前活动独立显示槽位", swp, new String[]{"slot"}));
+
+        JSONObject tp = new JSONObject();
+        tp.put("text", prop("可选：控件上显示的文字或描述（如 搜索 / 确认 / 详情）"));
+        tp.put("fx", prop("可选：视觉比例横坐标 0..1（WebView/无节点控件时与 fy 配合使用）"));
+        tp.put("fy", prop("可选：视觉比例纵坐标 0..1（与 fx 配合使用）"));
+        tp.put("x", prop("可选：像素横坐标（与 y 配合使用）"));
+        tp.put("y", prop("可选：像素纵坐标（与 x 配合使用）"));
+        tp.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_tap", "点击屏幕控件：优先传 text 按文字/描述点击；若控件树无该元素则传 fx/fy（0..1）或 x/y 坐标点击", tp, new String[]{}));
+
+        JSONObject yp = new JSONObject();
+        yp.put("text", prop("要输入的文字（支持中文）"));
+        yp.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_type", "向当前输入框输入文字", yp, new String[]{"text"}));
+
+        JSONObject kp = new JSONObject();
+        kp.put("key", prop("按键名或键码：back / enter / home / del 或 Android keycode 数字"));
+        kp.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_key", "向当前屏幕发送系统按键（如返回 back、回车 enter）", kp, new String[]{"key"}));
+
+        JSONObject sep = new JSONObject();
+        sep.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_see", "截图当前界面并附带真实图像供视觉识别（适用于 WebView 表格、图片、按钮坐标定位）", sep, new String[]{}));
+
+        JSONObject np = new JSONObject();
+        np.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_nodes", "读取当前界面控件树（文字+desc+bounds 坐标）", np, new String[]{}));
+
+        JSONObject clp = new JSONObject();
+        clp.put("slot", prop("可选：要关闭的槽位 1..4"));
+        clp.put("all", prop("可选：传 true 关闭全部独立显示"));
+        a.put(tool("vs_close", "关闭独立显示", clp, new String[]{}));
+
+        JSONObject cp = new JSONObject();
+        cp.put("cmd", prop("口令，如 检查root / 列出应用 / back / 知识 索引"));
+        cp.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_cmd", "执行备用口令", cp, new String[]{"cmd"}));
+
+        JSONObject sp = new JSONObject();
+        sp.put("fx1", prop("起点 x 比例 0..1")); sp.put("fy1", prop("起点 y 比例 0..1"));
+        sp.put("fx2", prop("终点 x 比例 0..1")); sp.put("fy2", prop("终点 y 比例 0..1"));
+        sp.put("slot", prop("可选：槽位 1..4"));
+        a.put(tool("vs_swipe", "在屏幕上滑动（用于列表滚动或下拉框翻页）", sp, new String[]{"fx1", "fy1", "fx2", "fy2"}));
+
+        // ---- 个性化知识库自由读写工具 (/storage/emulated/0/LLM/) ----
+        JSONObject kbl = new JSONObject();
+        kbl.put("dir", prop("可选：相对目录，如 me / memory / apps / tasks / skills / uploads / scratch，留空列根目录"));
+        kbl.put("recursive", prop("可选：true/false，默认 true"));
+        a.put(tool("kb_list", "列出个性化知识库目录与文件（返回相对路径与绝对路径）", kbl, new String[]{}));
+
+        JSONObject kbr = new JSONObject();
+        kbr.put("path", prop("知识库相对路径（或 /storage/emulated/0/LLM/... 绝对路径），如 INDEX.md / me/profile.md / apps/jinrixiaoyuan.md"));
+        a.put(tool("kb_read", "读取个性化知识库中的文件内容", kbr, new String[]{"path"}));
+
+        JSONObject kbw = new JSONObject();
+        kbw.put("path", prop("要创建或覆写的相对路径（自动建父目录），如 apps/jinrixiaoyuan.md 或 memory/daily/2026-12-21.md"));
+        kbw.put("content", prop("完整 Markdown 文本内容"));
+        a.put(tool("kb_write", "自由创建或覆写个性化知识库文件", kbw, new String[]{"path", "content"}));
+
+        JSONObject kba = new JSONObject();
+        kba.put("path", prop("要追加的相对路径（不存在则自动创建），如 memory/long_term.md 或 me/preferences.md"));
+        kba.put("content", prop("要追加的 Markdown 文本内容"));
+        a.put(tool("kb_append", "向个性化知识库文件末尾追加内容", kba, new String[]{"path", "content"}));
+
+        JSONObject kbe = new JSONObject();
+        kbe.put("path", prop("要修改的文件相对路径"));
+        kbe.put("target", prop("要被替换的原文本片段（精确匹配）"));
+        kbe.put("replacement", prop("替换后的新文本"));
+        a.put(tool("kb_edit", "精确局部编辑个性化知识库文件", kbe, new String[]{"path", "target", "replacement"}));
+
+        JSONObject kbs = new JSONObject();
+        kbs.put("query", prop("搜索关键词"));
+        kbs.put("dir", prop("可选：限定搜索子目录，如 apps / memory / uploads"));
+        a.put(tool("kb_search", "在个性化知识库中全文搜索关键词", kbs, new String[]{"query"}));
+
+        JSONObject kbd = new JSONObject();
+        kbd.put("path", prop("要删除的知识库文件相对路径（如 scratch/tmp.md）"));
+        a.put(tool("kb_delete", "删除知识库中的草稿或废弃文件", kbd, new String[]{"path"}));
+
+        if (useCustomImg) {
+            JSONObject dp = new JSONObject();
+            dp.put("prompt", prop("要画什么（中文描述即可）"));
+            dp.put("size", prop("可选：1024x1024 / 1536x1024 / 1024x1536，默认 1024x1024"));
+            a.put(tool("vs_draw", "AI 生图：按提示词生成一张图片并保存，返回图片路径", dp, new String[]{"prompt"}));
+        }
+        if (useCustomSearch) {
+            JSONObject wp = new JSONObject();
+            wp.put("query", prop("搜索关键词（中文/英文皆可）"));
+            wp.put("max_results", prop("可选：返回条数，默认 5，最多 8"));
+            a.put(tool("vs_search", "联网搜索（Tavily）：返回网页标题、链接、摘要", wp, new String[]{"query"}));
+        }
+        return a;
+    }
+
+    /** 联网搜索：Tavily /search，返回标题+链接+摘要的紧凑文本。 */
+    private static String webSearch(Context ctx, String query, int max) {
+        try {
+            if (query == null || query.trim().isEmpty()) return "{\"ok\":false,\"error\":\"缺少 query\"}";
+            JSONObject c = CfgClient.get(ctx);
+            if (!Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true)) return "{\"ok\":false,\"error\":\"已关闭自定义联网搜索\"}";
+            String key = Store.str(c, Store.K_SEARCH_KEY, "").trim();
+            if (key.isEmpty()) return "{\"ok\":false,\"error\":\"未配置搜索 API Key（search_key）\"}";
+            if (max <= 0) max = 5;
+            if (max > 8) max = 8;
+            JSONObject body = new JSONObject();
+            body.put("query", query.trim());
+            body.put("max_results", max);
+            HttpURLConnection conn = (HttpURLConnection) new URL("https://api.tavily.com/search").openConnection();
+            conn.setConnectTimeout(25000);
+            conn.setReadTimeout(90000);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + key);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connection", "close");
+            OutputStream os = conn.getOutputStream();
+            os.write(body.toString().getBytes("UTF-8")); os.flush(); os.close();
+            int code = conn.getResponseCode();
+            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String resp = readAll(in);
+            if (code >= 400) return "{\"ok\":false,\"error\":\"HTTP " + code + ": " + VsScreen.esc(cut(resp, 200)) + "\"}";
+            JSONObject jo = new JSONObject(resp);
+            JSONArray arr = jo.optJSONArray("results");
+            StringBuilder sb = new StringBuilder();
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject r0 = arr.optJSONObject(i);
+                    if (r0 == null) continue;
+                    String t = r0.optString("title", "");
+                    String u = r0.optString("url", "");
+                    String ct = r0.optString("content", "");
+                    if (ct.length() > 300) ct = ct.substring(0, 300);
+                    sb.append(i + 1).append(". ").append(t).append("\n").append(u).append("\n").append(ct).append("\n\n");
+                }
+            }
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("count", arr == null ? 0 : arr.length());
+            out.put("result", sb.toString());
+            return out.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    /** 生图：调用户配置的 OpenAI 兼容生图模型（/v1/images/generations），b64 存成 PNG。 */
+    private static String draw(Context ctx, String prompt, String size) {
+        try {
+            if (prompt == null || prompt.trim().isEmpty()) return "{\"ok\":false,\"error\":\"缺少 prompt\"}";
+            JSONObject c = CfgClient.get(ctx);
+            if (!Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true)) return "{\"ok\":false,\"error\":\"当前为官方生图模式\"}";
+            String base = Store.str(c, Store.K_IMAGE_BASE, "").trim();
+            if (base.isEmpty()) base = "https://api.openai.com";
+            String key = Store.str(c, Store.K_IMAGE_KEY, "").trim();
+            String model = Store.str(c, Store.K_IMAGE_MODEL, "").trim();
+            if (model.isEmpty()) model = "gpt-image-2-1k";
+            if (key.isEmpty()) return "{\"ok\":false,\"error\":\"未配置生图 API Key（image_key）\"}";
+            if (size == null || size.trim().isEmpty()) size = "1024x1024";
+            String url;
+            if (base.endsWith("/v1/images/generations")) url = base;
+            else if (base.endsWith("/v1")) url = base + "/images/generations";
+            else url = (base.endsWith("/") ? base : base + "/") + "v1/images/generations";
+            JSONObject body = new JSONObject();
+            body.put("model", model); body.put("prompt", prompt); body.put("n", 1); body.put("size", size.trim());
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(300000);
+            conn.setUseCaches(false);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + key);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Connection", "close");
+            OutputStream os = conn.getOutputStream();
+            os.write(body.toString().getBytes("UTF-8")); os.flush(); os.close();
+            int code = conn.getResponseCode();
+            InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            String resp = readAll(in);
+            if (code >= 400) return "{\"ok\":false,\"error\":\"HTTP " + code + ": " + VsScreen.esc(cut(resp, 300)) + "\"}";
+            JSONObject jo = new JSONObject(resp);
+            JSONArray arr = jo.optJSONArray("data");
+            if (arr == null || arr.length() == 0) return "{\"ok\":false,\"error\":\"生图接口没有返回 data\"}";
+            JSONObject d0 = arr.getJSONObject(0);
+            String b64 = d0.optString("b64_json", "");
+            if (b64 == null || b64.isEmpty()) return "{\"ok\":false,\"error\":\"返回里没有 b64_json\"}";
+            byte[] png = Base64.decode(b64, Base64.DEFAULT);
+            String name = "amoo-img-" + System.currentTimeMillis() + ".png";
+            File f = new File(ctx.getFilesDir(), name);
+            FileOutputStream fos = new FileOutputStream(f);
+            fos.write(png); fos.close();
+            String dest = "/storage/emulated/0/tmp/" + name;
+            try {
+                Process pp = new ProcessBuilder("su", "-c", "mkdir -p /storage/emulated/0/tmp && cp '" + f.getAbsolutePath() + "' '" + dest + "' && chmod 644 '" + dest + "'").redirectErrorStream(true).start();
+                pp.waitFor();
+            } catch (Throwable ignore) { }
+            JSONObject out = new JSONObject();
+            out.put("ok", true); out.put("path", dest); out.put("model", model);
+            return out.toString();
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    private static int parseSlotArg(JSONObject a) {
+        int slot = 0;
+        if (a != null && a.has("slot")) {
+            try { slot = Integer.parseInt(String.valueOf(a.opt("slot")).trim()); } catch (Throwable ignore) { }
+        }
+        if (slot <= 0) {
+            Integer tl = TL_DEFAULT_SLOT.get();
+            if (tl != null && tl.intValue() > 0) slot = tl.intValue();
+        }
+        return slot;
+    }
+
+    private static double optDoubleFlexible(JSONObject a, String k, double def) {
+        if (a == null || !a.has(k) || a.isNull(k)) return def;
+        try { return Double.parseDouble(String.valueOf(a.opt(k)).trim()); }
+        catch (Throwable ignore) { return def; }
+    }
+
+    private static int optIntFlexible(JSONObject a, String k, int def) {
+        if (a == null || !a.has(k) || a.isNull(k)) return def;
+        try { return (int) Math.round(Double.parseDouble(String.valueOf(a.opt(k)).trim())); }
+        catch (Throwable ignore) { return def; }
+    }
+
+    private static String execTool(Context ctx, String name, String argsJson) {
+        try {
+            JSONObject a = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
+            int slot = parseSlotArg(a);
+            if ("vs_open".equals(name)) return VsCmd.openByLabelOnSlot(ctx, slot, a.optString("app", ""));
+            if ("vs_list".equals(name)) return VsScreen.listJson();
+            if ("vs_switch".equals(name)) return VsScreen.switchSlot(slot, optIntFlexible(a, "displayId", -1));
+            if ("vs_tap".equals(name)) {
+                String text = a.optString("text", "").trim();
+                boolean hasFx = a.has("fx") && a.has("fy") && !a.isNull("fx") && !a.isNull("fy");
+                boolean hasXy = a.has("x") && a.has("y") && !a.isNull("x") && !a.isNull("y");
+                if (!text.isEmpty()) {
+                    String r = VsCmd.tapOnSlot(ctx, slot, text);
+                    // 若按文字找不到且同时给了坐标，自动用坐标点击兜底
+                    if (r.contains("\"ok\":false") && (hasFx || hasXy)) {
+                        int w = VsScreen.screenW(slot), h = VsScreen.screenH(slot);
+                        int tx = hasFx ? (int) Math.round(Math.min(1.0, Math.max(0.0, optDoubleFlexible(a, "fx", 0.5))) * w)
+                                : optIntFlexible(a, "x", 0);
+                        int ty = hasFx ? (int) Math.round(Math.min(1.0, Math.max(0.0, optDoubleFlexible(a, "fy", 0.5))) * h)
+                                : optIntFlexible(a, "y", 0);
+                        r = VsScreen.inputSlot(slot, "tap", String.valueOf(tx), String.valueOf(ty));
+                    }
+                    if (r.contains("\"ok\":true")) sleepQuiet(700L);
+                    return r;
+                }
+                if (hasFx) {
+                    int w = VsScreen.screenW(slot), h = VsScreen.screenH(slot);
+                    if (w <= 0 || h <= 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建\"}";
+                    int tx = (int) Math.round(Math.min(1.0, Math.max(0.0, optDoubleFlexible(a, "fx", 0.5))) * w);
+                    int ty = (int) Math.round(Math.min(1.0, Math.max(0.0, optDoubleFlexible(a, "fy", 0.5))) * h);
+                    String r = VsScreen.inputSlot(slot, "tap", String.valueOf(tx), String.valueOf(ty));
+                    if (r.contains("\"ok\":true")) sleepQuiet(700L);
+                    return r;
+                }
+                if (hasXy) {
+                    int tx = optIntFlexible(a, "x", -1);
+                    int ty = optIntFlexible(a, "y", -1);
+                    if (tx >= 0 && ty >= 0) {
+                        String r = VsScreen.inputSlot(slot, "tap", String.valueOf(tx), String.valueOf(ty));
+                        if (r.contains("\"ok\":true")) sleepQuiet(700L);
+                        return r;
+                    }
+                }
+                return "{\"ok\":false,\"error\":\"vs_tap 需要 text、fx/fy 或 x/y\"}";
+            }
+            if ("vs_type".equals(name)) return VsScreen.type(ctx, slot, a.optString("text", ""));
+            if ("vs_key".equals(name)) {
+                String k = a.optString("key", "").trim().toLowerCase(Locale.US);
+                String code = "4";
+                if ("back".equals(k) || "返回".equals(k)) code = "4";
+                else if ("enter".equals(k) || "回车".equals(k)) code = "66";
+                else if ("home".equals(k)) code = "3";
+                else if ("del".equals(k) || "backspace".equals(k)) code = "67";
+                else if (k.matches("\\d+")) code = k;
+                return VsScreen.inputSlot(slot, "keyevent", code);
+            }
+            if ("vs_see".equals(name)) return VsScreen.see(ctx, slot);
+            if ("vs_nodes".equals(name)) return VsUi.dump(VsScreen.activeDisplay(slot));
+            if ("vs_close".equals(name)) {
+                boolean all = "true".equalsIgnoreCase(String.valueOf(a.opt("all")));
+                return VsScreen.closeSlot(slot, all);
+            }
+            if ("vs_cmd".equals(name)) return VsCmd.runOnSlot(ctx, slot, a.optString("cmd", ""));
+            if ("vs_draw".equals(name)) return draw(ctx, a.optString("prompt", ""), a.optString("size", ""));
+            if ("vs_search".equals(name)) return webSearch(ctx, a.optString("query", ""), optIntFlexible(a, "max_results", 5));
+            if ("vs_swipe".equals(name)) {
+                VsScreen.settleRefresh(slot);
+                int w = VsScreen.screenW(slot), h = VsScreen.screenH(slot);
+                int x1 = (int) (optDoubleFlexible(a, "fx1", 0.5) * w);
+                int y1 = (int) (optDoubleFlexible(a, "fy1", 0.7) * h);
+                int x2 = (int) (optDoubleFlexible(a, "fx2", 0.5) * w);
+                int y2 = (int) (optDoubleFlexible(a, "fy2", 0.3) * h);
+                String r = VsScreen.inputSlot(slot, "swipe", String.valueOf(x1), String.valueOf(y1), String.valueOf(x2), String.valueOf(y2), "300");
+                if (r.contains("\"ok\":true")) sleepQuiet(500L);
+                return r;
+            }
+            if ("kb_list".equals(name)) {
+                boolean rec = !"false".equalsIgnoreCase(String.valueOf(a.opt("recursive")));
+                return KbStore.list(a.optString("dir", ""), rec);
+            }
+            if ("kb_read".equals(name)) return KbStore.read(a.optString("path", ""));
+            if ("kb_write".equals(name)) return KbStore.write(a.optString("path", ""), a.optString("content", ""));
+            if ("kb_append".equals(name)) return KbStore.append(a.optString("path", ""), a.optString("content", ""));
+            if ("kb_edit".equals(name)) return KbStore.edit(a.optString("path", ""), a.optString("target", ""), a.optString("replacement", ""));
+            if ("kb_search".equals(name)) return KbStore.search(a.optString("query", ""), a.optString("dir", ""));
+            if ("kb_delete".equals(name)) return KbStore.delete(a.optString("path", ""), false);
+            return "{\"ok\":false,\"error\":\"unknown tool " + VsScreen.esc(name) + "\"}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    /** 给工具条目一个中文展示名：Amoo 的 A3.b() 会把“纯代码名”(如 vs_cmd) 判为隐藏。 */
+    private static String friendlyName(String name) {
+        if (name == null) return "手机操作";
+        if ("vs_open".equals(name)) return "打开应用";
+        if ("vs_list".equals(name)) return "查看独立显示";
+        if ("vs_switch".equals(name)) return "切换独立显示";
+        if ("vs_tap".equals(name)) return "点击控件";
+        if ("vs_type".equals(name)) return "输入文字";
+        if ("vs_key".equals(name)) return "发送按键";
+        if ("vs_see".equals(name)) return "视觉查看屏幕";
+        if ("vs_nodes".equals(name)) return "读取界面控件";
+        if ("vs_cmd".equals(name)) return "执行手机口令";
+        if ("vs_swipe".equals(name)) return "滑动屏幕";
+        if ("vs_close".equals(name)) return "关闭虚拟屏";
+        if ("vs_draw".equals(name)) return "生成图片";
+        if ("vs_search".equals(name)) return "联网搜索";
+        if ("kb_list".equals(name)) return "浏览知识库";
+        if ("kb_read".equals(name)) return "读取知识库";
+        if ("kb_write".equals(name)) return "写入知识库";
+        if ("kb_append".equals(name)) return "追加知识库";
+        if ("kb_edit".equals(name)) return "编辑知识库";
+        if ("kb_search".equals(name)) return "搜索知识库";
+        if ("kb_delete".equals(name)) return "清理知识库";
+        return "手机操作";
+    }
+
+    private static String param(String query, String key) {
+        try {
+            if (query == null || query.isEmpty()) return "";
+            for (String kv : query.split("&")) {
+                int i = kv.indexOf('=');
+                String k = i < 0 ? kv : kv.substring(0, i);
+                if (k.equals(key)) {
+                    String v = i < 0 ? "" : kv.substring(i + 1);
+                    return java.net.URLDecoder.decode(v, "UTF-8");
+                }
+            }
+        } catch (Throwable ignore) { }
+        return "";
+    }
+
+    /** 解析 Coze additional_messages：同时支持纯文本与 object_string（多模态图片/文件上传，带清晰路径与内容预览）。 */
+    private static UserTurn parseUserTurn(Context ctx, JSONObject req) {
+        UserTurn ut = new UserTurn();
+        try {
+            JSONObject lastMsg = null;
+            JSONArray msgs = req.optJSONArray("additional_messages");
+            if (msgs != null) {
+                for (int i = 0; i < msgs.length(); i++) {
+                    JSONObject m = msgs.optJSONObject(i);
+                    if (m != null && "user".equals(m.optString("role"))) lastMsg = m;
+                }
+            }
+            if (lastMsg == null) {
+                ut.plainText = req.optString("query", "");
+                ut.displayText = ut.plainText;
+                return ut;
+            }
+            String ctype = lastMsg.optString("content_type", "text");
+            String raw = lastMsg.optString("content", "");
+            if ("object_string".equals(ctype) || (raw.trim().startsWith("[") && raw.contains("\"type\""))) {
+                JSONArray parts = new JSONArray(raw);
+                StringBuilder textBuf = new StringBuilder();
+                StringBuilder fileInfoBuf = new StringBuilder();
+                JSONObject uploadIdx = loadUploadsIndex(ctx);
+                for (int i = 0; i < parts.length(); i++) {
+                    JSONObject p = parts.optJSONObject(i);
+                    if (p == null) continue;
+                    String tp = p.optString("type", "");
+                    if ("text".equals(tp)) {
+                        String t = p.optString("text", "");
+                        if (!t.isEmpty()) {
+                            if (textBuf.length() > 0) textBuf.append('\n');
+                            textBuf.append(t);
+                        }
+                    } else if ("image".equals(tp) || "file".equals(tp)) {
+                        String fid = p.optString("file_id", "").trim();
+                        String alt = p.optString("text", "").trim();
+                        JSONObject rec = (!fid.isEmpty() && uploadIdx.has(fid)) ? uploadIdx.optJSONObject(fid) : null;
+                        String fname = rec != null ? rec.optString("file_name", fid) : (alt.isEmpty() ? fid : alt);
+                        String relPath = rec != null ? rec.optString("rel_path", "") : "";
+                        String absPath = rec != null ? rec.optString("abs_path", alt) : alt;
+                        String cachePath = rec != null ? rec.optString("cache_path", alt) : alt;
+                        String mime = rec != null ? rec.optString("mime", guessMime(fname)) : guessMime(fname);
+                        long bytes = rec != null ? rec.optLong("bytes", 0L) : 0L;
+
+                        JSONObject att = new JSONObject();
+                        att.put("type", tp);
+                        att.put("file_id", fid);
+                        att.put("file_name", fname);
+                        att.put("rel_path", relPath);
+                        att.put("abs_path", absPath);
+                        att.put("bytes", bytes);
+                        ut.attachments.add(att);
+
+                        fileInfoBuf.append("\n- [上传").append("image".equals(tp) ? "图片" : "文件").append("] ")
+                                .append("名称=").append(fname);
+                        if (bytes > 0) fileInfoBuf.append("，大小=").append(bytes).append("B");
+                        if (!relPath.isEmpty()) fileInfoBuf.append("，知识库相对路径=").append(relPath);
+                        if (!absPath.isEmpty()) fileInfoBuf.append("，完整路径=").append(absPath);
+
+                        if ("image".equals(tp) || mime.startsWith("image/")) {
+                            String dUrl = encodeScreenshotAsJpegDataUrl(cachePath, 1280, 86, false);
+                            if (dUrl == null && !absPath.equals(cachePath)) dUrl = encodeScreenshotAsJpegDataUrl(absPath, 1280, 86, false);
+                            if (dUrl != null) ut.imageDataUrls.add(dUrl);
+                        } else if (mime.startsWith("text/") || mime.contains("json") || mime.contains("csv")) {
+                            try {
+                                File cf = new File(cachePath);
+                                if (cf.isFile() && cf.canRead() && cf.length() <= 32768) {
+                                    String preview = readAll(new FileInputStream(cf));
+                                    fileInfoBuf.append("\n  文件内容：\n").append(cut(preview, 6000));
+                                }
+                            } catch (Throwable ignore) { }
+                        }
+                    }
+                }
+                ut.plainText = textBuf.toString();
+                if (fileInfoBuf.length() > 0) {
+                    ut.displayText = (ut.plainText.isEmpty() ? "请查看我上传的内容：" : ut.plainText)
+                            + "\n\n【本次随消息上传的附件与清晰路径】" + fileInfoBuf.toString();
+                } else {
+                    ut.displayText = ut.plainText;
+                }
+                return ut;
+            }
+            ut.plainText = raw;
+            ut.displayText = raw;
+        } catch (Throwable t) {
+            Log.w(TAG, "parseUserTurn err: " + t);
+            ut.plainText = req.optString("query", "");
+            ut.displayText = ut.plainText;
+        }
+        return ut;
+    }
+
+    private static String cut(String s, int n) {
+        if (s == null) return "";
+        return s.length() > n ? s.substring(0, n) + "..." : s;
+    }
+}

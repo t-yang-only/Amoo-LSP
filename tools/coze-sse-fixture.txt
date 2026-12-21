@@ -1,0 +1,28 @@
+id: 1
+event: conversation.chat.created
+data: {"id":"chat-1","conversation_id":"cv-1","bot_id":"bot-local","status":"created"}
+
+id: 2
+event: conversation.chat.in_progress
+data: {"id":"chat-1","conversation_id":"cv-1","bot_id":"bot-local","status":"in_progress"}
+
+id: 3
+event: conversation.message.delta
+data: {"id":"msg-1","conversation_id":"cv-1","bot_id":"bot-local","role":"assistant","type":"answer","content":"你好，"}
+
+id: 4
+event: conversation.message.delta
+data: {"id":"msg-1","conversation_id":"cv-1","bot_id":"bot-local","role":"assistant","type":"answer","content":"我是"}
+
+id: 5
+event: conversation.message.delta
+data: {"id":"msg-1","conversation_id":"cv-1","bot_id":"bot-local","role":"assistant","type":"answer","content":"本地 Coze 兼容端点。"}
+
+id: 6
+event: conversation.message.completed
+data: {"id":"msg-1","conversation_id":"cv-1","bot_id":"bot-local","role":"assistant","type":"answer","content":"你好，我是本地 Coze 兼容端点。","content_type":"text"}
+
+id: 7
+event: conversation.chat.completed
+data: {"id":"chat-1","conversation_id":"cv-1","bot_id":"bot-local","status":"completed","usage":{"token_count":12,"output_count":9,"input_count":3}}
+

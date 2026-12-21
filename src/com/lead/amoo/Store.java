@@ -1,0 +1,126 @@
+package com.lead.amoo;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONObject;
+
+public final class Store {
+    public static final String PREFS = "amoo_cfg";
+    public static final String AUTHORITY = "com.lead.amoo.config";
+    public static final String URI = "content://" + AUTHORITY;
+
+    public static final String K_AUDIT_OFF = "audit_off";
+    public static final String K_TERMS_OFF = "terms_off";
+    public static final String K_MODEL = "model";
+    public static final String K_IMAGE_MODEL = "image_model";
+    public static final String K_IMAGE_BASE = "image_base";
+    public static final String K_IMAGE_KEY = "image_key";
+    public static final String K_SEARCH_KEY = "search_key"; // "" = 默认(auto)
+    public static final String K_USE_CUSTOM_IMAGE = "use_custom_image";   // 是否替换官方生图模型（非破坏性开关）
+    public static final String K_USE_CUSTOM_SEARCH = "use_custom_search"; // 是否启用自定义 Tavily 联网搜索
+    public static final String K_THINK = "think_level"; // follow / off / low / medium / high / max
+    public static final String K_INJECT_LEVEL = "inject_level";
+    public static final String K_PROVIDER = "provider";
+    public static final String K_BASE_URL = "base_url";
+    public static final String K_THIRD_MODEL = "third_model";
+    public static final String K_API_KEY = "api_key";
+    public static final String K_NET_PROBE = "net_probe"; // 网络取证探针（默认关）
+    public static final String K_VD_LAB = "vd_lab";       // Ability 实验（默认关）
+    public static final String K_VD_GUI_TYPE = "vd_gui_type";   // GuiAgentConfig.taskType（默认 1，见 docs §28）
+    public static final String K_VD_START_MODE = "vd_start_mode"; // GuiAgentConfig.startMode（默认 0 = Amoo 自己的默认）
+    public static final String K_CHAT_ROUTE = "chat_route"; // 第三方聊天路由旁路（默认关）
+    public static final String K_AGENT_TYPE = "agent_type"; // chat_route 生效时的 agentType（默认 third_part）
+    public static final String K_COZE_BASE = "coze_base";   // chat_route 生效时的 Coze 端点（空=不覆盖）
+    public static final String K_VS_SERVER = "vs_server";   // 虚拟屏控制面（默认关，需重启 Amoo 生效）
+    public static final String K_CTX_TOKENS = "ctx_tokens"; // 目标上下文窗口 token 数（默认 65536 = 64K，自动按模型上限适配）
+    public static final String K_CTX_COMPRESS = "ctx_compress"; // 超预算时自动结构化压缩较早上下文（默认开）
+
+    private Store() { }
+
+    public static SharedPreferences prefs(Context c) {
+        return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static JSONObject defaultsJson() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put(K_AUDIT_OFF, "true");
+            o.put(K_TERMS_OFF, "true");
+            o.put(K_MODEL, "");
+            o.put(K_IMAGE_MODEL, "");
+            o.put(K_IMAGE_BASE, "");
+            o.put(K_IMAGE_KEY, "");
+            o.put(K_SEARCH_KEY, "");
+            o.put(K_USE_CUSTOM_IMAGE, "true");
+            o.put(K_USE_CUSTOM_SEARCH, "true");
+            o.put(K_THINK, "follow");
+            o.put(K_INJECT_LEVEL, "false");
+            o.put(K_PROVIDER, "");
+            o.put(K_BASE_URL, "");
+            o.put(K_THIRD_MODEL, "");
+            o.put(K_API_KEY, "");
+            o.put(K_NET_PROBE, "false");
+        o.put(K_VS_SERVER, "false");
+            o.put(K_VD_LAB, "false");
+            o.put(K_VD_GUI_TYPE, "1");
+            o.put(K_VD_START_MODE, "0");
+            o.put(K_CHAT_ROUTE, "false");
+            o.put(K_AGENT_TYPE, "third_part");
+            o.put(K_COZE_BASE, "");
+            o.put(K_CTX_TOKENS, "65536");
+            o.put(K_CTX_COMPRESS, "true");
+        } catch (Throwable ignore) { }
+        return o;
+    }
+
+    public static JSONObject toJson(SharedPreferences sp) {
+        JSONObject o = defaultsJson();
+        try {
+            o.put(K_AUDIT_OFF, sp.getString(K_AUDIT_OFF, "true"));
+            o.put(K_TERMS_OFF, sp.getString(K_TERMS_OFF, "true"));
+            o.put(K_MODEL, sp.getString(K_MODEL, ""));
+            o.put(K_IMAGE_MODEL, sp.getString(K_IMAGE_MODEL, ""));
+            o.put(K_IMAGE_BASE, sp.getString(K_IMAGE_BASE, ""));
+            o.put(K_IMAGE_KEY, sp.getString(K_IMAGE_KEY, ""));
+            o.put(K_SEARCH_KEY, sp.getString(K_SEARCH_KEY, ""));
+            o.put(K_USE_CUSTOM_IMAGE, sp.getString(K_USE_CUSTOM_IMAGE, "true"));
+            o.put(K_USE_CUSTOM_SEARCH, sp.getString(K_USE_CUSTOM_SEARCH, "true"));
+            o.put(K_THINK, sp.getString(K_THINK, "follow"));
+            o.put(K_INJECT_LEVEL, sp.getString(K_INJECT_LEVEL, "false"));
+            o.put(K_PROVIDER, sp.getString(K_PROVIDER, ""));
+            o.put(K_BASE_URL, sp.getString(K_BASE_URL, ""));
+            o.put(K_THIRD_MODEL, sp.getString(K_THIRD_MODEL, ""));
+            o.put(K_API_KEY, sp.getString(K_API_KEY, ""));
+            o.put(K_NET_PROBE, sp.getString(K_NET_PROBE, "false"));
+        o.put(K_VS_SERVER, sp.getString(K_VS_SERVER, "false"));
+        // 透传未知键（例如调试开关 vs_autotest），否则通过 content call 写入的自定义键读不回来
+        for (java.util.Map.Entry<String, ?> e : sp.getAll().entrySet()) {
+            String k = e.getKey();
+            Object v = e.getValue();
+            if (!o.has(k) && v instanceof String) o.put(k, (String) v);
+        }
+            o.put(K_VD_LAB, sp.getString(K_VD_LAB, "false"));
+            o.put(K_VD_GUI_TYPE, sp.getString(K_VD_GUI_TYPE, "1"));
+            o.put(K_VD_START_MODE, sp.getString(K_VD_START_MODE, "0"));
+            o.put(K_CHAT_ROUTE, sp.getString(K_CHAT_ROUTE, "false"));
+            o.put(K_AGENT_TYPE, sp.getString(K_AGENT_TYPE, "third_part"));
+            o.put(K_COZE_BASE, sp.getString(K_COZE_BASE, ""));
+            o.put(K_CTX_TOKENS, sp.getString(K_CTX_TOKENS, "65536"));
+            o.put(K_CTX_COMPRESS, sp.getString(K_CTX_COMPRESS, "true"));
+        } catch (Throwable ignore) { }
+        return o;
+    }
+
+    public static boolean bool(JSONObject o, String k, boolean def) {
+        if (o == null) return def;
+        String v = o.optString(k, def ? "true" : "false");
+        return "true".equalsIgnoreCase(v) || "1".equals(v);
+    }
+
+    public static String str(JSONObject o, String k, String def) {
+        if (o == null) return def;
+        String v = o.optString(k, def);
+        return v == null ? def : v;
+    }
+}

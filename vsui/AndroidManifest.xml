@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.lead.vsui"
+    android:versionCode="1"
+    android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="VsUi" android:hasCode="true" android:usesCleartextTraffic="true" />
+    <instrumentation
+        android:name="com.lead.vsui.VsUiInstr"
+        android:targetPackage="com.lead.vsui"
+        android:label="vsui" />
+</manifest>

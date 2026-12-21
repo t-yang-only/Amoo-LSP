@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+vsui/build/
+*.apk
+*.idsig
+*.dex
+*.jar
+*.class
+*.zip
+
+# Signing keys (auto-generated locally by build.ps1, never commit!)
+*.keystore
+*.jks
+*.p12
+
+# Python / temp / logs
+__pycache__/
+*.pyc
+*.log
+.tmp/
+_tmp/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,70 @@
+[
+  {
+    "name": "vs_open",
+    "description": "在虚拟屏里打开一个应用。会先创建（复用）虚拟屏，再把应用启动到那块屏上。用户说法示例：在虚拟屏打开淘宝、虚拟屏里开设置、开个虚拟屏跑应用。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "pkg": { "type": "string", "description": "应用包名，如 com.taobao.taobao、com.android.settings" }
+      },
+      "required": ["pkg"]
+    }
+  },
+  {
+    "name": "vs_see",
+    "description": "看虚拟屏现在的画面：把最新一帧存成 PNG 并返回路径和尺寸。用户说法示例：看看虚拟屏、截图看看、现在虚拟屏什么样。",
+    "inputSchema": { "type": "object", "properties": {}, "required": [] }
+  },
+  {
+    "name": "vs_tap",
+    "description": "在虚拟屏上点击。三种用法：① 分数坐标 fx/fy（0~1，相对虚拟屏宽高，推荐配合 vs_see 的截图）；② 绝对像素 x/y；③ 用 text/desc 按界面控件点击（先读控件找到它，再点它的中心）。用户说法示例：点一下搜索框、在虚拟屏点中间、点「设置」。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fx": { "type": "number", "description": "横向比例 0~1（从左往右）" },
+        "fy": { "type": "number", "description": "纵向比例 0~1（从上往下）" },
+        "x": { "type": "number", "description": "绝对像素 x（可选，优先 fx/fy）" },
+        "y": { "type": "number", "description": "绝对像素 y" },
+        "text": { "type": "string", "description": "按控件文字点击（与 fx/fy 二选一）" },
+        "desc": { "type": "string", "description": "按控件描述点击" }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_nodes",
+    "description": "读虚拟屏当前界面的控件文字节点（无障碍树），返回带 bounds 的节点列表，用于「按控件点击」。用户说法示例：虚拟屏上都有什么、看看一下控件。",
+    "inputSchema": { "type": "object", "properties": {}, "required": [] }
+  },
+  {
+    "name": "vs_swipe",
+    "description": "在虚拟屏上滑动。用分数坐标（fx1/fy1 → fx2/fy2）或像素坐标。用户说法示例：往下翻一页、往上滑一下。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "fx1": { "type": "number", "description": "起点横向比例 0~1" },
+        "fy1": { "type": "number", "description": "起点纵向比例 0~1" },
+        "fx2": { "type": "number", "description": "终点横向比例 0~1" },
+        "fy2": { "type": "number", "description": "终点纵向比例 0~1" },
+        "dur": { "type": "number", "description": "持续时间毫秒，缺省 300" }
+      },
+      "required": ["fx1", "fy1", "fx2", "fy2"]
+    }
+  },
+  {
+    "name": "vs_type",
+    "description": "往虚拟屏当前的输入框里输入文字（ASCII 走 input text；中文走剪贴板粘贴）。用户说法示例：在虚拟屏输入关键词、打上「手机壳」。",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": { "type": "string", "description": "要输入的文本" }
+      },
+      "required": ["text"]
+    }
+  },
+  {
+    "name": "vs_close",
+    "description": "关闭虚拟屏并释放资源。用户说法示例：关掉虚拟屏、结束虚拟屏任务。",
+    "inputSchema": { "type": "object", "properties": {}, "required": [] }
+  }
+]

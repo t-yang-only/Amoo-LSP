@@ -1,0 +1,233 @@
+package com.lead.amoo;
+
+import org.json.JSONObject;
+
+import java.lang.reflect.Method;
+
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+
+/**
+ * 动态对话路由 + 官方思考程度注入：
+ * 1. auto（model == ""）走原生 AgentBusClient（官方 Amoo），选定具体模型且开启 chat_route 时
+ *    动态委托给 ThirdPartClient -> 本地 ChatRelay（支持运行期即时切换，无需重启 Amoo）。
+ * 2. 官方 agentbus chat.send（ClawChannelAgentBusBinding#O）按 think_level 注入 thinking 参数，
+ *    彻底解决官方 auto 模式下思考程度未生效的问题。
+ * 3. 会话身份闸门：允许新建会话空 key 通过 G.f(Object)，避免 10091。
+ */
+final class RouteThinkGate {
+    private static final String C_AGENTBUS_CLIENT = "com.stepos.agentframework.chatcore.agents.AgentBusClient";
+    private static final String C_ABBFF_CLIENT = "com.stepos.agentframework.chatcore.agents.ABBffClient";
+    private static final String C_THIRDPART_CLIENT = "com.stepos.agentframework.chatcore.agents.ThirdPartClient";
+    private static final String C_REQ_PARAM = "com.stepos.agentframework.chatcore.agents.z";
+    private static final String C_DISPATCH_CB = "com.stepos.agentframework.chatcore.agents.AgentDispatcher$b";
+    private static final String C_CLAW_BINDING = "com.stepos.agentframework.adapter.agentbus.ClawChannelAgentBusBinding";
+    private static final String C_AGENTBUS_MSG = "com.stepos.agentbus.generated.Message";
+    private static final String C_CONTINUATION = "Uc.c";
+    private static final String C_IDENTITY_G = "com.stepos.agentframework.adapter.agentbus.G";
+
+    private static volatile boolean installed;
+    private static volatile Object sThirdPartClient;
+    private static volatile Method sThirdPartA0;
+
+    private RouteThinkGate() { }
+
+    static void install(ClassLoader cl) {
+        if (installed) return;
+        installed = true;
+        hookDynamicRoute(cl, C_AGENTBUS_CLIENT);
+        hookDynamicRoute(cl, C_ABBFF_CLIENT);
+        hookOfficialThinking(cl);
+        hookIdentityGate(cl);
+        hookCozeCancelCrashGuard(cl);
+    }
+
+    /** 把模块 think_level 映射为官方 agentbus chat.send 的 params.thinking 值。 */
+    static String mapOfficialThinking(String level) {
+        if (level == null) return null;
+        String k = level.trim().toLowerCase();
+        if (k.isEmpty() || "follow".equals(k)) return null;
+        if ("off".equals(k)) return "off";
+        if ("low".equals(k)) return "low";
+        if ("medium".equals(k)) return "medium";
+        if ("high".equals(k)) return "high";
+        if ("max".equals(k)) return "xhigh";
+        return k;
+    }
+
+    private static Object getThirdPartClient(ClassLoader cl) throws Throwable {
+        Object client = sThirdPartClient;
+        if (client != null && sThirdPartA0 != null) return client;
+        synchronized (RouteThinkGate.class) {
+            if (sThirdPartClient != null && sThirdPartA0 != null) return sThirdPartClient;
+            Class<?> tpCls = Class.forName(C_THIRDPART_CLIENT, true, cl);
+            Class<?> reqCls = Class.forName(C_REQ_PARAM, false, cl);
+            Class<?> cbCls = Class.forName(C_DISPATCH_CB, false, cl);
+            Method m = tpCls.getDeclaredMethod("a0", reqCls, cbCls);
+            m.setAccessible(true);
+            Object inst = tpCls.getDeclaredConstructor().newInstance();
+            sThirdPartA0 = m;
+            sThirdPartClient = inst;
+            return inst;
+        }
+    }
+
+    private static void hookDynamicRoute(final ClassLoader cl, final String clientClsName) {
+        try {
+            Class<?> c = Class.forName(clientClsName, false, cl);
+            Class<?> reqCls = Class.forName(C_REQ_PARAM, false, cl);
+            Class<?> cbCls = Class.forName(C_DISPATCH_CB, false, cl);
+            Method m = c.getDeclaredMethod("a0", reqCls, cbCls);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        JSONObject cfg = Hook.cfg();
+                        boolean route = Store.bool(cfg, Store.K_CHAT_ROUTE, false);
+                        String model = Store.str(cfg, Store.K_MODEL, "").trim();
+                        if (!route || model.isEmpty()) {
+                            XposedBridge.log("AmooLsp: route official auto (" + c.getSimpleName()
+                                    + ") think=" + Store.str(cfg, Store.K_THINK, "follow"));
+                            return;
+                        }
+                        Object tp = getThirdPartClient(cl);
+                        Object ret = sThirdPartA0.invoke(tp, p.args[0], p.args[1]);
+                        p.setResult(ret);
+                        XposedBridge.log("AmooLsp: route custom model=" + model
+                                + " think=" + Store.str(cfg, Store.K_THINK, "follow")
+                                + " via ThirdPartClient");
+                    } catch (Throwable t) {
+                        Hook.log("dynamicRoute " + clientClsName, t);
+                    }
+                }
+            });
+            XposedBridge.log("AmooLsp: routethink hooked " + clientClsName + "#a0");
+        } catch (Throwable t) {
+            Hook.log("hookDynamicRoute " + clientClsName, t);
+        }
+    }
+
+    private static void hookOfficialThinking(ClassLoader cl) {
+        try {
+            Class<?> bindingCls = Class.forName(C_CLAW_BINDING, false, cl);
+            Class<?> msgCls = Class.forName(C_AGENTBUS_MSG, false, cl);
+            Class<?> contCls = Class.forName(C_CONTINUATION, false, cl);
+            Method m = bindingCls.getDeclaredMethod("O", String.class, msgCls, String.class, Long.class, contCls);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam p) {
+                    try {
+                        if (p.args == null || p.args.length < 3) return;
+                        String level = Store.str(Hook.cfg(), Store.K_THINK, "follow");
+                        String mapped = mapOfficialThinking(level);
+                        if (mapped == null) return;
+                        Object old = p.args[2];
+                        p.args[2] = mapped;
+                        XposedBridge.log("AmooLsp: official chat.send thinking " + old + " -> " + mapped + " (cfg=" + level + ")");
+                    } catch (Throwable t) {
+                        Hook.log("officialThinking", t);
+                    }
+                }
+            });
+            XposedBridge.log("AmooLsp: routethink hooked ClawChannelAgentBusBinding#O");
+        } catch (Throwable t) {
+            Hook.log("hookOfficialThinking", t);
+        }
+    }
+
+    private static void hookIdentityGate(ClassLoader cl) {
+        try {
+            Class<?> gCls = Class.forName(C_IDENTITY_G, false, cl);
+            Method m = gCls.getDeclaredMethod("f", Object.class);
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        Object r = p.getResult();
+                        Object arg = (p.args != null && p.args.length > 0) ? p.args[0] : null;
+                        if (r instanceof Boolean && !((Boolean) r).booleanValue()
+                                && arg instanceof String && ((String) arg).isEmpty()) {
+                            p.setResult(Boolean.TRUE);
+                            Hook.event("identity gate: empty key allowed");
+                        }
+                    } catch (Throwable ignore) { }
+                }
+            });
+            XposedBridge.log("AmooLsp: routethink hooked G#f");
+        } catch (Throwable t) {
+            Hook.log("hookIdentityGate", t);
+        }
+    }
+
+    /**
+     * 修复 Amoo 内置 CozeClient$b#c(EventSource, Throwable, Response) 的崩溃缺陷：
+     * OkHttp EventSourceListener.onFailure 传入的 Response（无论 200 还是其它状态码）其 body 往往已被剥离为
+     * UnreadableResponseBody（混淆类 lf.h），原代码直接调用 response.b().n() (body().string()) 会抛
+     * IllegalStateException 导致 Amoo 闪退。
+     * 检测到不可读 body 或 200 响应时提前把 response 置 null，并在 afterHook 中兜底吞掉同类 IllegalStateException。
+     */
+    private static void hookCozeCancelCrashGuard(ClassLoader cl) {
+        try {
+            Class<?> cbCls = Class.forName("com.stepos.agentframework.adapter.coze.CozeClient$b", false, cl);
+            for (Method m : cbCls.getDeclaredMethods()) {
+                if (!"c".equals(m.getName())) continue;
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length != 3 || pt[1] != Throwable.class) continue;
+                m.setAccessible(true);
+                XposedBridge.hookMethod(m, new XC_MethodHook() {
+                    @Override protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            Object resp = p.args[2];
+                            if (resp == null) return;
+                            boolean strip = false;
+                            String s = String.valueOf(resp);
+                            if (s.contains("code=200")) {
+                                strip = true;
+                            } else {
+                                // OkHttp EventSourceListener strips ResponseBody to UnreadableResponseBody (lf.h)
+                                try {
+                                    Method bm = resp.getClass().getDeclaredMethod("b");
+                                    bm.setAccessible(true);
+                                    Object body = bm.invoke(resp);
+                                    if (body != null) {
+                                        String bcn = body.getClass().getName();
+                                        if ("lf.h".equals(bcn) || bcn.toLowerCase().contains("unreadable")) {
+                                            strip = true;
+                                        }
+                                    }
+                                } catch (Throwable ignore) {
+                                    // If we can't inspect body safely on EventSource failure, strip to prevent crash
+                                    strip = true;
+                                }
+                            }
+                            if (strip) {
+                                p.args[2] = null;
+                                Hook.event("coze onFailure: stripped unreadable response to prevent crash (" + s + ")");
+                            }
+                        } catch (Throwable ignore) {
+                            p.args[2] = null;
+                        }
+                    }
+
+                    @Override protected void afterHookedMethod(MethodHookParam p) {
+                        Throwable th = p.getThrowable();
+                        if (th instanceof IllegalStateException) {
+                            String msg = th.getMessage();
+                            if (msg != null && msg.contains("Unreadable ResponseBody")) {
+                                p.setThrowable(null);
+                                Hook.event("coze onFailure: suppressed Unreadable ResponseBody crash");
+                            }
+                        }
+                    }
+                });
+                XposedBridge.log("AmooLsp: routethink hooked CozeClient$b#c crash guard");
+                break;
+            }
+        } catch (Throwable t) {
+            Hook.log("hookCozeCancelCrashGuard", t);
+        }
+    }
+}

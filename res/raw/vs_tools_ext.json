@@ -1,0 +1,12 @@
+{
+  "serverExts": { "versionCode": 1 },
+  "toolExts": [
+    { "toolName": "vs_open", "ext": { "classification": "VS/Open", "timeout": 60 } },
+    { "toolName": "vs_see", "ext": { "classification": "VS/Capture", "timeout": 60 } },
+    { "toolName": "vs_tap", "ext": { "classification": "VS/Input", "timeout": 60 } },
+    { "toolName": "vs_nodes", "ext": { "classification": "VS/Query", "timeout": 60 } },
+    { "toolName": "vs_swipe", "ext": { "classification": "VS/Input", "timeout": 60 } },
+    { "toolName": "vs_type", "ext": { "classification": "VS/Input", "timeout": 60 } },
+    { "toolName": "vs_close", "ext": { "classification": "VS/Close", "timeout": 60 } }
+  ]
+}

@@ -1,0 +1,913 @@
+package com.lead.amoo;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class SettingsActivity extends Activity {
+
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP  = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private boolean syncing = false;
+    private boolean labExpanded = false;
+
+    private TextView modelNameView;
+    private TextView levelBadgeView;
+
+    private TextView statusRouteDot;
+    private TextView statusImageDot;
+    private TextView statusSearchDot;
+
+    private TextView mediaModeBadge;
+    private TextView routeModeBadge;
+    private TextView officialToggleBtn;
+    private LinearLayout imgFieldsBox;
+    private LinearLayout searchFieldsBox;
+
+    private TextView labCountBadge;
+    private ImageView labChevron;
+    private LinearLayout labBody;
+
+    private final List<FieldBinding> fieldBindings = new ArrayList<FieldBinding>();
+    private final List<SwitchBinding> switchBindings = new ArrayList<SwitchBinding>();
+
+    private static final class FieldBinding {
+        final String key;
+        final EditText edit;
+        final TextView badge;
+        FieldBinding(String key, EditText edit, TextView badge) {
+            this.key = key; this.edit = edit; this.badge = badge;
+        }
+    }
+
+    private static final class SwitchBinding {
+        final String key;
+        final boolean def;
+        final Switch sw;
+        SwitchBinding(String key, boolean def, Switch sw) {
+            this.key = key; this.def = def; this.sw = sw;
+        }
+    }
+
+    private int dp(float v) { return UiStyle.dp(this, v); }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setupEdgeToEdge();
+
+        FrameLayout frame = new FrameLayout(this);
+        frame.setBackgroundColor(UiStyle.BG_CANVAS);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(UiStyle.BG_CANVAS);
+        sv.setFillViewport(true);
+        sv.setVerticalScrollBarEnabled(false);
+
+        final LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(36), dp(16), dp(36));
+        sv.addView(root, new ViewGroup.LayoutParams(MATCH, WRAP));
+        frame.addView(sv, new FrameLayout.LayoutParams(MATCH, MATCH));
+
+        // Top translucent status-bar gradient scrim so scrolling cards never collide with clock/battery
+        final View topScrim = new View(this);
+        GradientDrawable scrim = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xF20E0E10, 0xCC0E0E10, 0x000E0E10});
+        topScrim.setBackground(scrim);
+        final FrameLayout.LayoutParams scrimLp = new FrameLayout.LayoutParams(MATCH, dp(52));
+        scrimLp.gravity = Gravity.TOP;
+        frame.addView(topScrim, scrimLp);
+
+        frame.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int top = dp(28);
+                int bottom = dp(24);
+                try {
+                    android.graphics.Insets sb = insets.getInsets(
+                            WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    top = sb.top;
+                    bottom = sb.bottom;
+                } catch (Throwable ignore) { }
+                root.setPadding(dp(16), top + dp(14), dp(16), bottom + dp(28));
+                scrimLp.height = top + dp(18);
+                topScrim.setLayoutParams(scrimLp);
+                return insets;
+            }
+        });
+
+        setContentView(frame);
+        JSONObject cfg = CfgClient.get(this);
+
+        buildHeader(root);
+        buildStatusStrip(root);
+        buildModelCard(root);
+        buildContextCard(root, cfg);
+        buildMediaAndSearchCard(root, cfg);
+        buildAuditCard(root, cfg);
+        buildThirdPartyCard(root, cfg);
+        buildLabAccordionCard(root, cfg);
+        buildFooter(root);
+
+        refreshAll();
+    }
+
+    private void setupEdgeToEdge() {
+        Window w = getWindow();
+        if (w == null) return;
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                w.setDecorFitsSystemWindows(false);
+                WindowInsetsController ctrl = w.getInsetsController();
+                if (ctrl != null) {
+                    ctrl.setSystemBarsAppearance(0,
+                            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                    | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                }
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refreshAll();
+    }
+
+    // ---------------------------------------------------------------- Hero Header
+
+    private void buildHeader(LinearLayout root) {
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        FrameLayout iconWrap = new FrameLayout(this);
+        iconWrap.setBackground(UiStyle.rounded(this, 0x1AF3A382, 16, 0x33F3A382, 1f));
+        iconWrap.setPadding(dp(3), dp(3), dp(3), dp(3));
+
+        ImageView icon = new ImageView(this);
+        int iconId = getResources().getIdentifier("ic_launcher", "drawable", getPackageName());
+        if (iconId != 0) icon.setImageResource(iconId);
+        icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        UiStyle.clipRounded(icon, UiStyle.dpf(this, 13));
+        iconWrap.addView(icon, new FrameLayout.LayoutParams(dp(48), dp(48)));
+        header.addView(iconWrap, new LinearLayout.LayoutParams(dp(54), dp(54)));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        tlp.leftMargin = dp(14);
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView title = new TextView(this);
+        title.setText("Amoo LSP");
+        title.setTextColor(UiStyle.TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setLetterSpacing(0.01f);
+        titleRow.addView(title);
+
+        TextView ver = UiStyle.pillBadge(this, "v0.3", UiStyle.ACCENT_TEXT, UiStyle.ACCENT_SOFT, UiStyle.ACCENT_STROKE);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        vlp.leftMargin = dp(8);
+        titleRow.addView(ver, vlp);
+        texts.addView(titleRow);
+
+        TextView sub = new TextView(this);
+        sub.setText("模型调度 · 自定义生图 · 联网搜索 · 隐私规则");
+        sub.setTextColor(UiStyle.TEXT_SECONDARY);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        slp.topMargin = dp(2);
+        texts.addView(sub, slp);
+
+        header.addView(texts, tlp);
+
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        hlp.bottomMargin = dp(14);
+        root.addView(header, hlp);
+    }
+
+    private void buildStatusStrip(LinearLayout root) {
+        LinearLayout strip = new LinearLayout(this);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setBackground(UiStyle.rounded(this, UiStyle.BG_CARD, 16, UiStyle.STROKE_CARD, 1f));
+        strip.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        statusRouteDot = buildStatusChip(strip, true);
+        addVerticalSep(strip);
+        statusImageDot = buildStatusChip(strip, false);
+        addVerticalSep(strip);
+        statusSearchDot = buildStatusChip(strip, false);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.bottomMargin = dp(14);
+        root.addView(strip, lp);
+    }
+
+    private TextView buildStatusChip(LinearLayout parent, boolean first) {
+        TextView tv = new TextView(this);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        tv.setTypeface(UiStyle.medium());
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        parent.addView(tv, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        return tv;
+    }
+
+    private void addVerticalSep(LinearLayout parent) {
+        View v = new View(this);
+        v.setBackgroundColor(UiStyle.DIVIDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(Math.max(1, dp(1)), dp(14));
+        lp.leftMargin = dp(6);
+        lp.rightMargin = dp(6);
+        parent.addView(v, lp);
+    }
+
+    // ---------------------------------------------------------------- Card 1: Model & Thinking
+
+    private void buildModelCard(LinearLayout root) {
+        LinearLayout card = card();
+        addSectionHeader(card, "模型与思考", null);
+
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.HORIZONTAL);
+        tile.setGravity(Gravity.CENTER_VERTICAL);
+        tile.setBackground(UiStyle.rippleRounded(this, UiStyle.BG_CARD_ALT, 16, UiStyle.STROKE_CONTROL, 1f));
+        tile.setPadding(dp(16), dp(14), dp(14), dp(14));
+        tile.setClickable(true);
+        UiStyle.applyPressScale(tile);
+        tile.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                InputUi.showPanel(SettingsActivity.this, new Runnable() {
+                    @Override public void run() { refreshAll(); }
+                });
+            }
+        });
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        TextView lbl = new TextView(this);
+        lbl.setText("当前对话模型");
+        lbl.setTextColor(UiStyle.TEXT_MUTED);
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        left.addView(lbl);
+
+        modelNameView = new TextView(this);
+        modelNameView.setTextColor(UiStyle.TEXT_PRIMARY);
+        modelNameView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f);
+        modelNameView.setTypeface(UiStyle.medium());
+        modelNameView.setSingleLine(true);
+        modelNameView.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams mnlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        mnlp.topMargin = dp(2);
+        left.addView(modelNameView, mnlp);
+        tile.addView(left, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        levelBadgeView = UiStyle.pillBadge(this, "即时", UiStyle.ACCENT_TEXT, UiStyle.ACCENT_SOFT, UiStyle.ACCENT_STROKE);
+        levelBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        levelBadgeView.setPadding(dp(10), dp(5), dp(10), dp(5));
+        LinearLayout.LayoutParams lblp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        lblp.leftMargin = dp(10);
+        tile.addView(levelBadgeView, lblp);
+
+        ImageView chev = new ImageView(this);
+        chev.setImageDrawable(UiStyle.icon(this, UiStyle.ICON_CHEVRON_RIGHT, UiStyle.TEXT_SECONDARY, 16));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        clp.leftMargin = dp(8);
+        tile.addView(chev, clp);
+
+        card.addView(tile, new LinearLayout.LayoutParams(MATCH, WRAP));
+        addNote(card, "点按打开底部面板，快速切换模型、推理强度与上下文上限（auto = 跟随 App 默认）。");
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 1b: Context & Compaction
+
+    private void buildContextCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        addSectionHeader(card, "上下文与自动压缩", null);
+        addField(card, "目标上下文上限（tokens，默认 65536 = 64K）", Store.K_CTX_TOKENS,
+                "65536（超出所选模型上限时自动按模型最大值适配）", InputType.TYPE_CLASS_NUMBER, false);
+        addDivider(card, 10);
+        addSwitchRow(card, "启用自动上下文压缩",
+                "对话历史或长步骤接近预算上限（约 72%）时自动提炼结构化摘要，防止串台或超长报错",
+                Store.K_CTX_COMPRESS, true, null);
+        addNote(card, "统一目标 64K；若官方或第三方模型本身上限更低（如 32K），会在发送前及报错时自动适配至模型支持上限并触发压缩。");
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 2: Image & Search
+
+    private void buildMediaAndSearchCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        mediaModeBadge = UiStyle.pillBadge(this, "自定义", UiStyle.ACCENT_TEXT, UiStyle.ACCENT_SOFT, UiStyle.ACCENT_STROKE);
+        addSectionHeader(card, "生图与联网搜索", mediaModeBadge);
+
+        addSwitchRow(card, "替换官方生图模型", "开启后画图走自定义生图接口；关闭即切回官方生图（不丢密钥）",
+                Store.K_USE_CUSTOM_IMAGE, true, new Runnable() {
+                    @Override public void run() { updateMediaVisibility(); refreshStatus(); }
+                });
+
+        imgFieldsBox = new LinearLayout(this);
+        imgFieldsBox.setOrientation(LinearLayout.VERTICAL);
+        addField(imgFieldsBox, "生图模型", Store.K_IMAGE_MODEL, "如 gpt-image-2-1k", 0, false);
+        addField(imgFieldsBox, "生图接口 Base URL", Store.K_IMAGE_BASE, "https://api.openai.com", 0, false);
+        addField(imgFieldsBox, "生图 API Key", Store.K_IMAGE_KEY, "sk-…",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+        card.addView(imgFieldsBox, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        addDivider(card, 14);
+
+        addSwitchRow(card, "启用 Tavily 联网搜索", "开启后查询新闻、价格或实时资料时调用 Tavily；关闭则不干预",
+                Store.K_USE_CUSTOM_SEARCH, true, new Runnable() {
+                    @Override public void run() { updateMediaVisibility(); refreshStatus(); }
+                });
+
+        searchFieldsBox = new LinearLayout(this);
+        searchFieldsBox.setOrientation(LinearLayout.VERTICAL);
+        addField(searchFieldsBox, "Tavily API Key", Store.K_SEARCH_KEY, "tvly-…",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+        card.addView(searchFieldsBox, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        // Action row: non-destructive official switch + optional clear keys
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        alp.topMargin = dp(16);
+
+        officialToggleBtn = new TextView(this);
+        officialToggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        officialToggleBtn.setTypeface(UiStyle.medium());
+        officialToggleBtn.setGravity(Gravity.CENTER);
+        officialToggleBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        officialToggleBtn.setClickable(true);
+        UiStyle.applyPressScale(officialToggleBtn);
+        officialToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleOfficialMedia(); }
+        });
+        actions.addView(officialToggleBtn, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        TextView clearBtn = new TextView(this);
+        clearBtn.setText("清空密钥");
+        clearBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        clearBtn.setTypeface(UiStyle.medium());
+        clearBtn.setTextColor(UiStyle.DANGER);
+        clearBtn.setGravity(Gravity.CENTER);
+        clearBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        clearBtn.setBackground(UiStyle.rippleRounded(this, UiStyle.DANGER_SOFT, 14, UiStyle.DANGER_STROKE, 1f));
+        clearBtn.setClickable(true);
+        UiStyle.applyPressScale(clearBtn);
+        clearBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmClearMediaKeys(); }
+        });
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(WRAP, WRAP);
+        clp.leftMargin = dp(10);
+        actions.addView(clearBtn, clp);
+
+        card.addView(actions, alp);
+        root.addView(card);
+    }
+
+    private void toggleOfficialMedia() {
+        JSONObject c = CfgClient.get(this);
+        boolean anyCustom = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true)
+                || Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true);
+        String next = anyCustom ? "false" : "true";
+        CfgClient.set(this, Store.K_USE_CUSTOM_IMAGE, next);
+        CfgClient.set(this, Store.K_USE_CUSTOM_SEARCH, next);
+        HookBridge.invalidate();
+        refreshAll();
+        Toast.makeText(this, anyCustom
+                ? "已一键切回官方默认（已保留密钥，随时可恢复）"
+                : "已恢复自定义生图与联网搜索", Toast.LENGTH_SHORT).show();
+    }
+
+    private void confirmClearMediaKeys() {
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("清空生图与搜索配置？")
+                .setMessage("会清空生图模型、接口地址、生图 Key 与 Tavily Key，并切回官方默认。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("清空", new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        CfgClient.set(SettingsActivity.this, Store.K_IMAGE_MODEL, "");
+                        CfgClient.set(SettingsActivity.this, Store.K_IMAGE_BASE, "");
+                        CfgClient.set(SettingsActivity.this, Store.K_IMAGE_KEY, "");
+                        CfgClient.set(SettingsActivity.this, Store.K_SEARCH_KEY, "");
+                        CfgClient.set(SettingsActivity.this, Store.K_USE_CUSTOM_IMAGE, "false");
+                        CfgClient.set(SettingsActivity.this, Store.K_USE_CUSTOM_SEARCH, "false");
+                        HookBridge.invalidate();
+                        refreshAll();
+                        Toast.makeText(SettingsActivity.this, "已清空并切回官方", Toast.LENGTH_SHORT).show();
+                    }
+                }).show();
+    }
+
+    // ---------------------------------------------------------------- Card 3: Audit
+
+    private void buildAuditCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        addSectionHeader(card, "审查与请求控制", null);
+        addSwitchRow(card, "关闭云审查", "跳过云端内容审核拦截，默认全部放行", Store.K_AUDIT_OFF, true, null);
+        addDivider(card, 2);
+        addSwitchRow(card, "关闭敏感词改写", "保留原始提问，不触发内置敏感词表替换", Store.K_TERMS_OFF, true, null);
+        addDivider(card, 2);
+        addSwitchRow(card, "注入 thinkingLevel", "在请求元数据中附带当前推理档位（实验项）", Store.K_INJECT_LEVEL, false, null);
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 4: Third-Party API
+
+    private void buildThirdPartyCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        routeModeBadge = UiStyle.pillBadge(this, "官方", UiStyle.TEXT_SECONDARY, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD);
+        addSectionHeader(card, "第三方对话 API", routeModeBadge);
+
+        addSwitchRow(card, "启用第三方对话路由", "开启后在聊天胶囊选择具体模型即走下方 API；选 auto 时走官方 Amoo（实时生效）",
+                Store.K_CHAT_ROUTE, false, new Runnable() {
+                    @Override public void run() { refreshStatus(); }
+                });
+        addDivider(card, 10);
+
+        addField(card, "Provider", Store.K_PROVIDER, "如 openai / deepseek / custom", 0, false);
+        addField(card, "Base URL", Store.K_BASE_URL, "https://api.example.com/v1", 0, false);
+        addField(card, "默认模型", Store.K_THIRD_MODEL, "如 deepseek-pro", 0, false);
+        addField(card, "API Key", Store.K_API_KEY, "sk-…",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+        addField(card, "Coze 中转端点", Store.K_COZE_BASE, "http://127.0.0.1:9100/", 0, false);
+
+        addNote(card, "auto 永远走官方 Amoo；选定自定义模型时经本地中转转发到上面的 OpenAI 兼容 API。");
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 5: Collapsible Lab & VS
+
+    private void buildLabAccordionCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        card.setPadding(0, 0, 0, 0);
+        UiStyle.clipRounded(card, UiStyle.dpf(this, 22));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        head.setPadding(dp(18), dp(16), dp(18), dp(16));
+        head.setBackground(UiStyle.rippleRounded(this, 0x00000000, 0, 0, 0));
+        head.setClickable(true);
+        head.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                labExpanded = !labExpanded;
+                updateLabAccordion();
+            }
+        });
+
+        View bar = new View(this);
+        bar.setBackground(UiStyle.rounded(this, UiStyle.TEXT_MUTED, 2, 0, 0));
+        head.addView(bar, new LinearLayout.LayoutParams(dp(3), dp(14)));
+
+        LinearLayout hTexts = new LinearLayout(this);
+        hTexts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams htlp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        htlp.leftMargin = dp(10);
+
+        TextView title = new TextView(this);
+        title.setText("高级与实验功能");
+        title.setTextColor(UiStyle.TEXT_PRIMARY);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        title.setTypeface(UiStyle.medium());
+        hTexts.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("虚拟屏控制面 · 网络取证 · Ability 投屏");
+        sub.setTextColor(UiStyle.TEXT_MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        hTexts.addView(sub);
+        head.addView(hTexts, htlp);
+
+        labCountBadge = UiStyle.pillBadge(this, "0 项已开", UiStyle.TEXT_SECONDARY, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD);
+        head.addView(labCountBadge);
+
+        labChevron = new ImageView(this);
+        labChevron.setImageDrawable(UiStyle.icon(this, UiStyle.ICON_CHEVRON_DOWN, UiStyle.TEXT_SECONDARY, 16));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        clp.leftMargin = dp(8);
+        head.addView(labChevron, clp);
+
+        card.addView(head, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        labBody = new LinearLayout(this);
+        labBody.setOrientation(LinearLayout.VERTICAL);
+        labBody.setPadding(dp(18), 0, dp(18), dp(16));
+        labBody.setVisibility(View.GONE);
+
+        addDivider(labBody, 0);
+        addSwitchRow(labBody, "虚拟屏本机控制面", "监听 127.0.0.1:9100（token 鉴权），修改后需重启 Amoo",
+                Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addDivider(labBody, 2);
+        addSwitchRow(labBody, "网络取证探针", "记录 REST / WebSocket 帧到 amoo_net.log，日常建议关闭",
+                Store.K_NET_PROBE, false, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addDivider(labBody, 2);
+        addSwitchRow(labBody, "Ability 投屏试验", "开启后长按聊天胶囊可打开系统 GUI 任务投屏实验面板",
+                Store.K_VD_LAB, false, new Runnable() { @Override public void run() { refreshStatus(); } });
+
+        // Side-by-side compact numeric fields
+        LinearLayout numRow = new LinearLayout(this);
+        numRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout col1 = new LinearLayout(this);
+        col1.setOrientation(LinearLayout.VERTICAL);
+        addField(col1, "GUI taskType", Store.K_VD_GUI_TYPE, "默认 1", InputType.TYPE_CLASS_NUMBER, false);
+        LinearLayout col2 = new LinearLayout(this);
+        col2.setOrientation(LinearLayout.VERTICAL);
+        addField(col2, "startMode", Store.K_VD_START_MODE, "默认 0", InputType.TYPE_CLASS_NUMBER, false);
+
+        LinearLayout.LayoutParams c1lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        c1lp.rightMargin = dp(6);
+        LinearLayout.LayoutParams c2lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        c2lp.leftMargin = dp(6);
+        numRow.addView(col1, c1lp);
+        numRow.addView(col2, c2lp);
+        labBody.addView(numRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        addNote(labBody, "控制面支持 create / launch / see / tap / swipe / key / type / pinch / close。");
+        card.addView(labBody, new LinearLayout.LayoutParams(MATCH, WRAP));
+        root.addView(card);
+    }
+
+    private void updateLabAccordion() {
+        if (labBody != null) labBody.setVisibility(labExpanded ? View.VISIBLE : View.GONE);
+        if (labChevron != null) {
+            labChevron.setImageDrawable(UiStyle.icon(this,
+                    labExpanded ? UiStyle.ICON_CHEVRON_UP : UiStyle.ICON_CHEVRON_DOWN,
+                    UiStyle.TEXT_SECONDARY, 16));
+        }
+    }
+
+    private void buildFooter(LinearLayout root) {
+        TextView footer = new TextView(this);
+        footer.setText("仅对 com.stepos.ailauncher 生效 · 所有设置即时保存");
+        footer.setTextColor(UiStyle.TEXT_MUTED);
+        footer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        footer.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        flp.topMargin = dp(6);
+        root.addView(footer, flp);
+    }
+
+    // ---------------------------------------------------------------- Live Refresh
+
+    private void refreshAll() {
+        try {
+            syncing = true;
+            JSONObject c = CfgClient.get(this);
+            for (int i = 0; i < switchBindings.size(); i++) {
+                SwitchBinding sb = switchBindings.get(i);
+                boolean want = Store.bool(c, sb.key, sb.def);
+                if (sb.sw.isChecked() != want) sb.sw.setChecked(want);
+            }
+            for (int i = 0; i < fieldBindings.size(); i++) {
+                FieldBinding fb = fieldBindings.get(i);
+                String want = Store.str(c, fb.key, "");
+                if (!fb.edit.hasFocus() && !want.equals(fb.edit.getText().toString())) {
+                    fb.edit.setText(want);
+                }
+                updateKeyBadge(fb.badge, want);
+            }
+            syncing = false;
+            updateMediaVisibility();
+            refreshStatus();
+        } catch (Throwable ignore) {
+            syncing = false;
+        }
+    }
+
+    private void updateMediaVisibility() {
+        JSONObject c = CfgClient.get(this);
+        boolean useImg = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true);
+        boolean useSearch = Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true);
+        if (imgFieldsBox != null) imgFieldsBox.setVisibility(useImg ? View.VISIBLE : View.GONE);
+        if (searchFieldsBox != null) searchFieldsBox.setVisibility(useSearch ? View.VISIBLE : View.GONE);
+    }
+
+    private void refreshStatus() {
+        try {
+            JSONObject c = CfgClient.get(this);
+            String m = InputUi.modelLabel(c);
+            String lv = InputUi.levelLabel(c);
+            if (modelNameView != null) modelNameView.setText("auto".equals(m) ? "自动跟随（官方）" : m);
+            if (levelBadgeView != null) {
+                boolean isMax = "Max".equals(lv);
+                boolean active = !"即时".equals(lv);
+                levelBadgeView.setText("推理 · " + lv);
+                levelBadgeView.setTextColor(isMax ? 0xFFFFD08A : (active ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_SECONDARY));
+                levelBadgeView.setBackground(UiStyle.rounded(this,
+                        isMax ? 0x2AFFC46B : (active ? UiStyle.ACCENT_SOFT : UiStyle.BG_INPUT), 99,
+                        isMax ? 0x70FFC46B : (active ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD), 0.9f));
+            }
+
+            boolean routeOn = Store.bool(c, Store.K_CHAT_ROUTE, false);
+            boolean usingCustomModel = routeOn && !"auto".equals(m);
+            boolean imgOn = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true)
+                    && !Store.str(c, Store.K_IMAGE_KEY, "").trim().isEmpty();
+            boolean searchOn = Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true)
+                    && !Store.str(c, Store.K_SEARCH_KEY, "").trim().isEmpty();
+
+            setStatusChip(statusRouteDot, usingCustomModel ? "● 第三方模型" : "● 官方 auto",
+                    usingCustomModel ? UiStyle.SUCCESS : UiStyle.ACCENT_TEXT);
+            setStatusChip(statusImageDot, imgOn ? "● 自定义生图" : "○ 官方生图", imgOn ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_MUTED);
+            setStatusChip(statusSearchDot, searchOn ? "● 联网搜索" : "○ 搜索关闭", searchOn ? UiStyle.SUCCESS : UiStyle.TEXT_MUTED);
+
+            boolean imgSwitchOn = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true);
+            boolean searchSwitchOn = Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true);
+            boolean anyCustom = imgSwitchOn || searchSwitchOn;
+
+            if (mediaModeBadge != null) {
+                mediaModeBadge.setText(anyCustom ? "自定义" : "官方默认");
+                mediaModeBadge.setTextColor(anyCustom ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_SECONDARY);
+                mediaModeBadge.setBackground(UiStyle.rounded(this,
+                        anyCustom ? UiStyle.ACCENT_SOFT : UiStyle.BG_CARD_ALT, 99,
+                        anyCustom ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD, 0.8f));
+            }
+            if (officialToggleBtn != null) {
+                if (anyCustom) {
+                    officialToggleBtn.setText("一键切回官方默认");
+                    officialToggleBtn.setTextColor(UiStyle.ACCENT_TEXT);
+                    officialToggleBtn.setBackground(UiStyle.rippleRounded(this,
+                            UiStyle.ACCENT_SOFT, 14, UiStyle.ACCENT_STROKE, 1f, UiStyle.RIPPLE_ACCENT));
+                } else {
+                    officialToggleBtn.setText("一键恢复自定义");
+                    officialToggleBtn.setTextColor(UiStyle.ACCENT_DARK);
+                    officialToggleBtn.setBackground(UiStyle.rippleRounded(this,
+                            UiStyle.ACCENT, 14, 0, 0, UiStyle.RIPPLE_LIGHT));
+                }
+            }
+
+            if (routeModeBadge != null) {
+                routeModeBadge.setText(usingCustomModel ? "第三方" : (routeOn ? "待命·官方" : "官方"));
+                routeModeBadge.setTextColor(usingCustomModel ? UiStyle.SUCCESS : UiStyle.TEXT_SECONDARY);
+                routeModeBadge.setBackground(UiStyle.rounded(this,
+                        usingCustomModel ? UiStyle.SUCCESS_SOFT : UiStyle.BG_CARD_ALT, 99,
+                        usingCustomModel ? UiStyle.SUCCESS_STROKE : UiStyle.STROKE_CARD, 0.8f));
+            }
+
+            int labActive = 0;
+            if (Store.bool(c, Store.K_VS_SERVER, false)) labActive++;
+            if (Store.bool(c, Store.K_NET_PROBE, false)) labActive++;
+            if (Store.bool(c, Store.K_VD_LAB, false)) labActive++;
+            if (labCountBadge != null) {
+                labCountBadge.setText(labActive > 0 ? (labActive + " 项已开") : "全部关闭");
+                labCountBadge.setTextColor(labActive > 0 ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_MUTED);
+                labCountBadge.setBackground(UiStyle.rounded(this,
+                        labActive > 0 ? UiStyle.ACCENT_SOFT : UiStyle.BG_CARD_ALT, 99,
+                        labActive > 0 ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD, 0.8f));
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    private void setStatusChip(TextView tv, String text, int color) {
+        if (tv == null) return;
+        tv.setText(text);
+        tv.setTextColor(color);
+    }
+
+    private void updateKeyBadge(TextView badge, String val) {
+        if (badge == null) return;
+        boolean ok = val != null && !val.trim().isEmpty();
+        badge.setText(ok ? "已配置" : "未填");
+        badge.setTextColor(ok ? UiStyle.SUCCESS : UiStyle.TEXT_MUTED);
+        badge.setBackground(UiStyle.rounded(this,
+                ok ? UiStyle.SUCCESS_SOFT : UiStyle.BG_CARD_ALT, 99,
+                ok ? UiStyle.SUCCESS_STROKE : UiStyle.STROKE_CARD, 0.8f));
+    }
+
+    // ---------------------------------------------------------------- UI Building Blocks
+
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(UiStyle.rounded(this, UiStyle.BG_CARD, 22, UiStyle.STROKE_CARD, 1f));
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.bottomMargin = dp(14);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private void addSectionHeader(LinearLayout card, String titleText, View trailingBadge) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+
+        View bar = new View(this);
+        bar.setBackground(UiStyle.rounded(this, UiStyle.ACCENT, 2, 0, 0));
+        row.addView(bar, new LinearLayout.LayoutParams(dp(3), dp(13)));
+
+        TextView t = new TextView(this);
+        t.setText(titleText);
+        t.setTextColor(UiStyle.TEXT_PRIMARY);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        t.setTypeface(UiStyle.medium());
+        t.setLetterSpacing(0.02f);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        tlp.leftMargin = dp(9);
+        row.addView(t, tlp);
+
+        if (trailingBadge != null) row.addView(trailingBadge);
+
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.bottomMargin = dp(12);
+        card.addView(row, lp);
+    }
+
+    private void addDivider(LinearLayout parent, float vMarginDp) {
+        View v = new View(this);
+        v.setBackgroundColor(UiStyle.DIVIDER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, Math.max(1, dp(0.8f)));
+        lp.topMargin = dp(vMarginDp);
+        lp.bottomMargin = dp(vMarginDp);
+        parent.addView(v, lp);
+    }
+
+    private void addNote(LinearLayout card, String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(UiStyle.TEXT_MUTED);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        t.setLineSpacing(dp(3), 1f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lp.topMargin = dp(10);
+        card.addView(t, lp);
+    }
+
+    private void addSwitchRow(LinearLayout card, String title, String sub,
+                              final String key, boolean def, final Runnable onChange) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(UiStyle.TEXT_PRIMARY);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        t.setTypeface(UiStyle.medium());
+        texts.addView(t);
+
+        TextView s = new TextView(this);
+        s.setText(sub);
+        s.setTextColor(UiStyle.TEXT_SECONDARY);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        s.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        slp.topMargin = dp(2);
+        texts.addView(s, slp);
+
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        tlp.rightMargin = dp(14);
+        row.addView(texts, tlp);
+
+        final Switch sw = UiStyle.styledSwitch(this, Store.bool(CfgClient.get(this), key, def),
+                new CompoundButton.OnCheckedChangeListener() {
+                    @Override public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                        if (syncing) return;
+                        CfgClient.set(SettingsActivity.this, key, isChecked ? "true" : "false");
+                        HookBridge.invalidate();
+                        if (onChange != null) onChange.run();
+                    }
+                });
+        row.addView(sw);
+        row.setClickable(true);
+        row.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { sw.toggle(); }
+        });
+
+        switchBindings.add(new SwitchBinding(key, def, sw));
+        card.addView(row, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    private void addField(LinearLayout parent, String label, final String key, String hint,
+                          final int inputType, boolean secretToggle) {
+        LinearLayout labelRow = new LinearLayout(this);
+        labelRow.setOrientation(LinearLayout.HORIZONTAL);
+        labelRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lrlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        lrlp.topMargin = dp(12);
+
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(UiStyle.TEXT_SECONDARY);
+        l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        l.setTypeface(UiStyle.medium());
+        labelRow.addView(l, new LinearLayout.LayoutParams(0, WRAP, 1f));
+
+        final TextView badge = secretToggle
+                ? UiStyle.pillBadge(this, "未填", UiStyle.TEXT_MUTED, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD)
+                : null;
+        if (badge != null) labelRow.addView(badge);
+        parent.addView(labelRow, lrlp);
+
+        FrameLayout box = new FrameLayout(this);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        blp.topMargin = dp(6);
+
+        final EditText et = new EditText(this);
+        et.setSingleLine(true);
+        et.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        et.setTextColor(UiStyle.TEXT_PRIMARY);
+        et.setHintTextColor(UiStyle.TEXT_HINT);
+        et.setHint(hint);
+        et.setBackground(UiStyle.inputBg(this, 14));
+        UiStyle.styleCursor(this, et);
+        et.setPadding(dp(14), dp(12), secretToggle ? dp(46) : dp(14), dp(12));
+        if (inputType != 0) et.setInputType(inputType);
+        String init = Store.str(CfgClient.get(this), key, "");
+        et.setText(init);
+        updateKeyBadge(badge, init);
+
+        et.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable s) {
+                if (syncing) return;
+                String val = s.toString();
+                CfgClient.set(SettingsActivity.this, key, val);
+                if (Store.K_BASE_URL.equals(key) || Store.K_API_KEY.equals(key)) ModelApi.clear();
+                HookBridge.invalidate();
+                updateKeyBadge(badge, val);
+                refreshStatus();
+            }
+        });
+        box.addView(et, new FrameLayout.LayoutParams(MATCH, WRAP));
+
+        if (secretToggle) {
+            final boolean[] revealed = new boolean[]{false};
+            final ImageView eye = new ImageView(this);
+            eye.setScaleType(ImageView.ScaleType.CENTER);
+            eye.setImageDrawable(UiStyle.icon(this, UiStyle.ICON_EYE_OFF, UiStyle.TEXT_MUTED, 18));
+            eye.setBackground(UiStyle.rippleRounded(this, 0x00000000, 12, 0, 0));
+            eye.setClickable(true);
+            eye.setContentDescription("显示或隐藏密钥");
+            eye.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    revealed[0] = !revealed[0];
+                    int sel = et.getSelectionEnd();
+                    et.setInputType(revealed[0]
+                            ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                            : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                    et.setTypeface(Typeface.DEFAULT);
+                    if (sel >= 0 && sel <= et.length()) et.setSelection(sel);
+                    eye.setImageDrawable(UiStyle.icon(SettingsActivity.this,
+                            revealed[0] ? UiStyle.ICON_EYE_OPEN : UiStyle.ICON_EYE_OFF,
+                            revealed[0] ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_MUTED, 18));
+                }
+            });
+            FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(dp(40), dp(40));
+            elp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+            elp.rightMargin = dp(4);
+            box.addView(eye, elp);
+        }
+
+        fieldBindings.add(new FieldBinding(key, et, badge));
+        parent.addView(box, blp);
+    }
+}
