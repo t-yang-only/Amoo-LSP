@@ -43,6 +43,12 @@ final class VsServer {
 }
 
 final class VsScreen {
+    static final class ConflictOutcome {
+        final boolean ok = true, recovered = false, blocked = false;
+        final long waitedMs = 0L;
+        final String note = "", errorJson = "";
+    }
+    static ConflictOutcome resolveVirtualConflict(Context ctx, int slot, int maxWaitMs) { return new ConflictOutcome(); }
     static final class Slot {
         int slot = 1;
         int displayId = 11;

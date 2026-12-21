@@ -200,18 +200,19 @@ final class TaskPushEngine {
             // 1. Ensure vsui (9300) is alive without waking physical screen
             VsUi.ensureWatcherRunning();
 
-            // 2. Allocate / reuse headless decoupled virtual display
-            int targetSlot = rec.slot;
-            if (targetSlot <= 0) {
-                int free = VsScreen.allocFreeSlot();
-                targetSlot = free > 0 ? free : Math.max(1, VsScreen.activeSlotId());
-            }
-            String cr = VsScreen.createSlot(ctx, targetSlot, false, 0, 0, 0);
+            // 2. Atomically allocate a free headless decoupled virtual display (zero parallel slot race!)
+            boolean forceNew = (rec.slot <= 0);
+            String cr = VsScreen.createSlot(ctx, rec.slot, forceNew, 0, 0, 0);
             JSONObject cj = new JSONObject(cr);
+            if (!cj.optBoolean("ok", false)) {
+                // If all MAX_SLOTS are occupied, fall back to activeSlot gracefully
+                cr = VsScreen.createSlot(ctx, Math.max(1, VsScreen.activeSlotId()), false, 0, 0, 0);
+                cj = new JSONObject(cr);
+            }
             if (!cj.optBoolean("ok", false)) {
                 throw new IllegalStateException("建虚屏失败: " + cj.optString("error", cr));
             }
-            rec.slot = cj.optInt("slot", targetSlot);
+            rec.slot = cj.optInt("slot", Math.max(1, rec.slot));
             rec.displayId = cj.optInt("displayId", VsScreen.displayId(rec.slot));
 
             // 3. Optional pre-launch app on this headless virtual display

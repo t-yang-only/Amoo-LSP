@@ -8,6 +8,11 @@ import java.util.Locale;
 final class RealScreenPolicy {
     static final long TAKEOVER_GRACE_MS = 1500L;
     static final long PULLED_GRACE_MS = 4000L;
+    static final long LAUNCH_SETTLE_MS = 2500L;
+
+    static final int CONFLICT_NONE = 0;
+    static final int CONFLICT_USER_ACTIVE = 1;
+    static final int CONFLICT_USER_LEFT_RECLAIM = 2;
 
     private RealScreenPolicy() { }
 
@@ -67,5 +72,30 @@ final class RealScreenPolicy {
         String low = p.toLowerCase(Locale.US);
         if ("android".equals(low) || "com.android.phone".equals(low) || "com.lead.vsui".equals(low)) return false;
         return !isTransientOverlayOrIme(p);
+    }
+
+    /**
+     * 虚拟屏与应用前台冲突判定（典型场景：虚拟屏正在操作微信，用户此时在真屏打开微信给文件传输助手发消息，再按主页键回到桌面）：
+     * - CONFLICT_NONE              ：任务仍在虚拟屏或未在真屏，无冲突；
+     * - CONFLICT_USER_ACTIVE       ：任务被用户切到真屏(display 0)且用户正在前台使用该应用 -> 必须礼让等待/暂停，绝不强抢；
+     * - CONFLICT_USER_LEFT_RECLAIM ：任务在真屏(display 0)，但用户已按主页键或切去其他应用 -> 可安全自动迁回虚拟屏恢复任务。
+     */
+    static int evaluateVirtualConflict(boolean isPulled, boolean isRealTakeover,
+                                       String targetPkg, int taskDisplayId, String topDisplay0Pkg) {
+        if (isPulled || isRealTakeover) return CONFLICT_NONE;
+        if (targetPkg == null || targetPkg.trim().isEmpty()) return CONFLICT_NONE;
+        if (taskDisplayId != 0) return CONFLICT_NONE;
+        String pkg = targetPkg.trim();
+        if (topDisplay0Pkg != null && topDisplay0Pkg.trim().equals(pkg)) {
+            return CONFLICT_USER_ACTIVE;
+        }
+        return CONFLICT_USER_LEFT_RECLAIM;
+    }
+
+    /** 避免 ensureOnVirtual 在应用启动稳定期（2.5s）之后强抢用户已在真屏主动打开的同名应用。 */
+    static boolean shouldSuppressAutoYank(long elapsedSinceLaunchMs, String targetPkg, String topDisplay0Pkg) {
+        if (elapsedSinceLaunchMs <= LAUNCH_SETTLE_MS) return false;
+        if (targetPkg == null || targetPkg.trim().isEmpty()) return false;
+        return topDisplay0Pkg != null && topDisplay0Pkg.trim().equals(targetPkg.trim());
     }
 }

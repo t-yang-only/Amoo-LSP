@@ -319,6 +319,8 @@ final class VsServer {
         }
         if ("/vs/nodes".equals(path)) {
             VsScreen.ensureSlotDisplaySynced(slot);
+            VsScreen.ConflictOutcome co = VsScreen.resolveVirtualConflict(ctx, slot, 25000);
+            if (co.blocked) return co.errorJson;
             int did = VsScreen.activeDisplay(slot);
             if (p.get("all") != null) did = -1;
             else if (p.get("d") != null) did = n(p, "d");
@@ -534,7 +536,7 @@ final class VsServer {
             if (did >= 0) {
                 int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
                 int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
-                boolean alwaysVision = "vs_see".equals(toolName);
+                boolean alwaysVision = "vs_see".equals(toolName) || res.optBoolean("conflictRecovered", false);
                 String existingPath = "vs_see".equals(toolName) ? res.optString("path", "") : "";
                 VisionEye.DualCapture dc = VisionEye.captureDual(ctx, slot, did, sw, sh, question, existingPath, alwaysVision, route, sessionId);
                 if (dc.screen != null) res.put("screen", dc.screen);

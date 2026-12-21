@@ -107,7 +107,9 @@ final class VsCmd {
                           boolean hasXy, int rawX, int rawY) {
         try {
             boolean migratedNow = VsScreen.ensureSlotDisplaySynced(slot);
-            if (migratedNow) {
+            VsScreen.ConflictOutcome co = VsScreen.resolveVirtualConflict(ctx, slot, 25000);
+            if (co.blocked) return co.errorJson;
+            if (migratedNow || co.recovered) {
                 try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
             }
             int did = VsScreen.activeDisplay(slot);
@@ -207,6 +209,11 @@ final class VsCmd {
             out.put("slot", slot > 0 ? slot : VsScreen.activeSlotId());
             out.put("displayId", did);
             if (migratedNow) out.put("migratedToVirtual", true);
+            if (co.recovered) {
+                out.put("conflictRecovered", true);
+                out.put("conflictWaitedMs", co.waitedMs);
+                out.put("conflictNote", co.note);
+            }
             out.put("method", method);
             out.put("transport", transport);
             out.put("x", tapX);

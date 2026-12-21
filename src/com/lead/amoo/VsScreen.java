@@ -59,6 +59,26 @@ final class VsScreen {
     private static final int FLAG_STEAL_TOP_FOCUS_DISABLED = 1 << 16;  // 65536
     private static final int FLAG_STEPOS_DECOUPLED_POWER = 1 << 17;    // 131072
 
+    static final class ConflictOutcome {
+        final boolean ok;
+        final boolean recovered;
+        final boolean blocked;
+        final long waitedMs;
+        final String note;
+        final String errorJson;
+
+        ConflictOutcome(boolean ok, boolean recovered, boolean blocked, long waitedMs, String note, String errorJson) {
+            this.ok = ok;
+            this.recovered = recovered;
+            this.blocked = blocked;
+            this.waitedMs = waitedMs;
+            this.note = note == null ? "" : note;
+            this.errorJson = errorJson == null ? "" : errorJson;
+        }
+    }
+
+    private static final Object CLIPBOARD_LOCK = new Object();
+
     static final class Slot {
         final int slot;
         final String name;
@@ -73,9 +93,11 @@ final class VsScreen {
         volatile Bitmap latest;
         volatile long latestAt = 0L;
         volatile String lastPkg = "";
+        volatile long launchedAt = 0L;
         volatile boolean pulled = false;
         volatile boolean realTakeover = false;
         volatile boolean migratedToVirtual = false;
+        volatile boolean conflictRecovered = false;
         volatile long pulledAt = 0L;
         volatile String pulledRoot = null;
         volatile String pulledPkg = null;
@@ -478,8 +500,10 @@ final class VsScreen {
                 s.dpi = ndpi;
                 s.flagsUsed = usedFlags;
                 SLOTS.put(slot, s);
-                activeSlot = slot;
-                syncLegacyPulled(s);
+                if (!forceNew || SLOTS.size() == 1 || SLOTS.get(activeSlot) == null) {
+                    activeSlot = slot;
+                    syncLegacyPulled(s);
+                }
                 try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
                 Log.i(TAG, "created " + s.name + " displayId=" + s.displayId + " flags=0x" + Integer.toHexString(usedFlags));
                 return "{\"ok\":true,\"slot\":" + slot + ",\"name\":\"" + esc(s.name)
@@ -533,6 +557,8 @@ final class VsScreen {
                 return "{\"ok\":false,\"error\":\"启动失败: " + esc(sr.timedOut ? "timeout" : sr.output.trim()) + "\"}";
             }
             s.lastPkg = cleanPkg;
+            s.launchedAt = SystemClock.uptimeMillis();
+            s.conflictRecovered = false;
             // Ensure task stays on its target virtual display (2 quick checks, only moves if strayed)
             for (int ei = 0; ei < 3; ei++) {
                 try { Thread.sleep(350); ensureOnVirtual(s.slot); } catch (Throwable ignore) { }
@@ -552,27 +578,145 @@ final class VsScreen {
         return j < 0 ? s.substring(i) : s.substring(i, j);
     }
 
-    static void ensureOnVirtual() { ensureOnVirtual(0); }
-
-    /** 目标 App 的 task 跑到主屏(0)时搬回它原本归属的虚拟屏；不干扰别的虚拟屏上的任务。 */
-    static void ensureOnVirtual(int slot) {
-        Slot s = getSlot(slot);
-        if (s == null || s.displayId < 0 || s.pulled || s.lastPkg == null || s.lastPkg.isEmpty()) return;
+    /** 查询指定包名的 RootTask 所在位置：[rootTaskId, displayIdStr]；未运行返回 null。 */
+    static String[] findTaskDisplay(String pkg) {
+        if (pkg == null || pkg.trim().isEmpty()) return null;
+        String clean = pkg.trim();
         try {
             SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return;
-            String root = null; String disp = null;
+            if (sr.timedOut || sr.output == null) return null;
+            String root = null, disp = null;
             for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     root = between(line, "RootTask id=", " ");
                     disp = between(line, "displayId=", " ");
                     continue;
                 }
-                if (root != null && line.contains("taskId=") && line.contains(" " + s.lastPkg + "/")) {
-                    if ("0".equals(disp)) {
-                        SuExec.run("/system/bin/am display move-stack " + root + " " + s.displayId, 4000L);
-                    }
+                if (root != null && line.contains("taskId=") && line.contains(" " + clean + "/")) {
+                    return new String[]{root.trim(), disp == null ? "-1" : disp.trim()};
                 }
+            }
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    /**
+     * 虚拟屏与物理真屏同名应用冲突自动调度器：
+     * 1. 若用户在真屏(display 0)打开了同一应用并正在前台使用 -> 绝不强抢，挂起悬浮提示并礼让等待（最多 maxWaitMs）；
+     * 2. 一旦用户按主页键或切去其他应用 -> 立刻无感迁回原虚拟屏并标记 conflictRecovered=true，提醒 AI 重新观察页面；
+     * 3. 若超过 maxWaitMs 用户仍在真屏使用 -> 安全礼让中断本次操作，返回结构化 conflict JSON。
+     */
+    static ConflictOutcome resolveVirtualConflict(Context ctx, int slot, int maxWaitMs) {
+        Slot s = getSlot(slot);
+        if (s == null || s.displayId < 0 || s.pulled || s.realTakeover) {
+            return new ConflictOutcome(true, false, false, 0L, "", "");
+        }
+        String pkg = s.lastPkg;
+        if (pkg == null || pkg.trim().isEmpty()) {
+            return new ConflictOutcome(true, false, false, 0L, "", "");
+        }
+        String[] loc = findTaskDisplay(pkg);
+        if (loc == null) {
+            return new ConflictOutcome(true, false, false, 0L, "", "");
+        }
+        int taskDisp = -1;
+        try { taskDisp = Integer.parseInt(loc[1]); } catch (Throwable ignore) { }
+        String top0 = topResumedPkgOnDisplay0();
+        int state = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, taskDisp, top0);
+        if (state == RealScreenPolicy.CONFLICT_NONE) {
+            return new ConflictOutcome(true, false, false, 0L, "", "");
+        }
+
+        if (state == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM) {
+            try { SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+            s.conflictRecovered = true;
+            s.wantFreshFrame = true;
+            try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
+            String note = "检测到 " + pkg + " 此前被切到真屏且用户已离开/回到主页，已自动迁回虚拟屏(slot=" + s.slot + ")继续；页面可能已变化，请先确认界面";
+            Log.i(TAG, "conflict auto-reclaimed immediately slot=" + s.slot + " pkg=" + pkg + " -> displayId=" + s.displayId);
+            try {
+                AuditStore.recordAction(ctx, "virtual_conflict", "", "", "conflict_reclaim",
+                        "{\"slot\":" + s.slot + ",\"pkg\":\"" + esc(pkg) + "\"}", "", "", true, 0, 0L, note);
+            } catch (Throwable ignore) { }
+            return new ConflictOutcome(true, true, false, 0L, note, "");
+        }
+
+        // CONFLICT_USER_ACTIVE: 礼让等待用户操作结束（例如给文件传输助手发完 123 后按主页键），绝不强抢用户前台！
+        long t0 = SystemClock.uptimeMillis();
+        int waitCap = Math.max(2000, Math.min(maxWaitMs > 0 ? maxWaitMs : 25000, 60000));
+        Log.i(TAG, "conflict detected: user active on display 0 in " + pkg + ", yielding slot=" + s.slot + " up to " + waitCap + "ms");
+        try {
+            if (ctx != null) {
+                FloatWin.setAttention(ctx, "conflict", "真屏占用暂停",
+                        "您正在使用当前应用，返回主页后自动继续后台任务", false, null, null);
+            }
+        } catch (Throwable ignore) { }
+        try {
+            while (SystemClock.uptimeMillis() - t0 < waitCap) {
+                if (s.closed) {
+                    return new ConflictOutcome(false, false, true, SystemClock.uptimeMillis() - t0,
+                            "虚拟屏已关闭", "{\"ok\":false,\"conflict\":true,\"error\":\"虚拟屏已关闭\"}");
+                }
+                try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                String[] curLoc = findTaskDisplay(pkg);
+                if (curLoc == null) {
+                    return new ConflictOutcome(true, false, false, SystemClock.uptimeMillis() - t0, "", "");
+                }
+                int curDisp = -1;
+                try { curDisp = Integer.parseInt(curLoc[1]); } catch (Throwable ignore) { }
+                String curTop0 = topResumedPkgOnDisplay0();
+                int st = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, curDisp, curTop0);
+                if (st == RealScreenPolicy.CONFLICT_NONE) {
+                    return new ConflictOutcome(true, false, false, SystemClock.uptimeMillis() - t0, "", "");
+                }
+                if (st == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM) {
+                    long waited = SystemClock.uptimeMillis() - t0;
+                    try { SuExec.run("/system/bin/am display move-stack " + curLoc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+                    s.conflictRecovered = true;
+                    s.wantFreshFrame = true;
+                    try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
+                    String note = "检测到您此前在真屏使用了 " + pkg + "，礼让等待 " + String.format(java.util.Locale.US, "%.1fs", waited / 1000.0)
+                            + " 待您返回主页后已自动迁回虚拟屏(slot=" + s.slot + ")继续；页面可能已变化，请重新查看屏幕后再操作";
+                    Log.i(TAG, "conflict yielded " + waited + "ms then auto-reclaimed slot=" + s.slot + " pkg=" + pkg);
+                    try {
+                        AuditStore.recordAction(ctx, "virtual_conflict", "", "", "conflict_yield_recover",
+                                "{\"slot\":" + s.slot + ",\"pkg\":\"" + esc(pkg) + "\"}", "", "", true, 0, waited, note);
+                    } catch (Throwable ignore) { }
+                    return new ConflictOutcome(true, true, false, waited, note, "");
+                }
+            }
+            long waited = SystemClock.uptimeMillis() - t0;
+            String errMsg = "检测到您正在真屏持续使用 " + pkg + "，已礼让等待 " + (waited / 1000)
+                    + "s 并安全中断本次后台操作以免打断您；待您按主页键离开后再重试即可自动继续";
+            String errJson = "{\"ok\":false,\"conflict\":true,\"conflict_state\":\"user_active_on_real\""
+                    + ",\"slot\":" + s.slot + ",\"package\":\"" + esc(pkg) + "\",\"waitedMs\":" + waited
+                    + ",\"error\":\"" + esc(errMsg) + "\"}";
+            Log.w(TAG, "conflict yield timeout slot=" + s.slot + " pkg=" + pkg + " waited=" + waited + "ms");
+            try {
+                AuditStore.recordAction(ctx, "virtual_conflict", "", "", "conflict_yield_interrupt",
+                        "{\"slot\":" + s.slot + ",\"pkg\":\"" + esc(pkg) + "\"}", "", "", false, 1, waited, errMsg);
+            } catch (Throwable ignore) { }
+            return new ConflictOutcome(false, false, true, waited, errMsg, errJson);
+        } finally {
+            try { FloatWin.clearAttention(); } catch (Throwable ignore) { }
+        }
+    }
+
+    static void ensureOnVirtual() { ensureOnVirtual(0); }
+
+    /** 目标 App 的 task 跑到主屏(0)时搬回它原本归属的虚拟屏；绝不强抢用户已在真屏主动打开使用的前台应用。 */
+    static void ensureOnVirtual(int slot) {
+        Slot s = getSlot(slot);
+        if (s == null || s.displayId < 0 || s.pulled || s.realTakeover || s.lastPkg == null || s.lastPkg.isEmpty()) return;
+        try {
+            long sinceLaunch = SystemClock.uptimeMillis() - s.launchedAt;
+            String top0 = topResumedPkgOnDisplay0();
+            if (RealScreenPolicy.shouldSuppressAutoYank(sinceLaunch, s.lastPkg, top0)) {
+                return; // 用户正在物理真屏主动使用该应用，礼让不强抢！
+            }
+            String[] loc = findTaskDisplay(s.lastPkg);
+            if (loc != null && "0".equals(loc[1])) {
+                SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 4000L);
             }
         } catch (Throwable ignore) { }
     }
@@ -984,12 +1128,16 @@ final class VsScreen {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
         boolean migratedNow = ensureSlotDisplaySynced(s.slot);
+        ConflictOutcome co = resolveVirtualConflict(ctx, s.slot, 25000);
+        if (co.blocked) return co.errorJson;
         if (s.pulled) {
             try {
                 File dir = new File(ctx.getCacheDir(), "vscreen");
                 if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs failed");
+                pruneVscreenCache(dir, 24);
                 File f = new File(dir, "main-" + SystemClock.uptimeMillis() + ".png");
-                SuExec.run("/system/bin/screencap -p " + SuExec.shQuote(f.getAbsolutePath()), 8000L);
+                SuExec.run("/system/bin/screencap -p " + SuExec.shQuote(f.getAbsolutePath())
+                        + " && chmod 644 " + SuExec.shQuote(f.getAbsolutePath()), 8000L);
                 return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath()) + "\",\"displayId\":0"
                         + ",\"mode\":\"real_screen\""
                         + ",\"screenW\":" + (s.width > 0 ? s.width : 1200) + ",\"screenH\":" + (s.height > 0 ? s.height : 2670)
@@ -997,7 +1145,7 @@ final class VsScreen {
                         + ",\"scaleX\":1,\"scaleY\":1}";
             } catch (Throwable ignore) { }
         }
-        if (migratedNow) {
+        if (migratedNow || co.recovered) {
             try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
         }
         s.wantFreshFrame = true;
@@ -1018,6 +1166,8 @@ final class VsScreen {
             boolean blank = isLikelyBlankFrame(bmp);
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath())
                     + "\",\"displayId\":" + s.displayId
+                    + (co.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + co.waitedMs
+                    + ",\"conflictNote\":\"" + esc(co.note) + "\"") : "")
                     + ",\"blankFrame\":" + blank
                     + ",\"screenW\":" + bmp.getWidth() + ",\"screenH\":" + bmp.getHeight()
                     + ",\"imageW\":" + bmp.getWidth() + ",\"imageH\":" + bmp.getHeight()
@@ -1075,7 +1225,9 @@ final class VsScreen {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
         boolean migratedNow = ensureSlotDisplaySynced(s.slot);
-        if (migratedNow) {
+        ConflictOutcome co = resolveVirtualConflict(null, s.slot, 25000);
+        if (co.blocked) return co.errorJson;
+        if (migratedNow || co.recovered) {
             try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
         }
         int targetDisp = s.activeDisplay();
@@ -1089,7 +1241,9 @@ final class VsScreen {
             }
             ensureOnVirtual(s.slot);
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"displayId\":" + targetDisp
-                    + (migratedNow ? ",\"migratedToVirtual\":true" : "") + "}";
+                    + (migratedNow ? ",\"migratedToVirtual\":true" : "")
+                    + (co.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + co.waitedMs
+                    + ",\"conflictNote\":\"" + esc(co.note) + "\"") : "") + "}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"注入异常: " + esc(String.valueOf(t)) + "\"}";
         }
@@ -1101,56 +1255,64 @@ final class VsScreen {
 
     static String type(Context ctx, int slot, String text, boolean clearFirst) {
         if (text == null || text.isEmpty()) return "{\"ok\":false,\"error\":\"text 不能为空\"}";
+        ConflictOutcome co = resolveVirtualConflict(ctx, slot, 25000);
+        if (co.blocked) return co.errorJson;
+        boolean ascii = true;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < 0x20 || c > 0x7e) { ascii = false; break; }
+        }
+        // 表单覆写(clear=true)或含中文/非ASCII时，优先走 vsui 无障碍 ACTION_SET_TEXT（原子替换且零剪贴板并发冲突！）
+        if (clearFirst || !ascii) {
+            try {
+                Slot s0 = getSlot(slot);
+                if (s0 != null && s0.displayId >= 0) {
+                    boolean mig = ensureSlotDisplaySynced(s0.slot);
+                    String stRes = VsUi.setText(s0.activeDisplay(), text);
+                    if (stRes != null && stRes.contains("\"ok\":true")) {
+                        return "{\"ok\":true,\"via\":\"a11y_set_text\",\"displayId\":" + s0.activeDisplay()
+                                + (mig ? ",\"migratedToVirtual\":true" : "")
+                                + (co.recovered ? ",\"conflictRecovered\":true" : "") + "}";
+                    }
+                }
+            } catch (Throwable ignore) { }
+        }
         if (clearFirst) {
             try {
-                // Select all (Ctrl+A = 113 + 29) then DEL (67) for clean form field replacement
                 inputSlot(slot, "keycombination", "113", "29");
                 Thread.sleep(80L);
                 inputSlot(slot, "keyevent", "67");
                 Thread.sleep(80L);
             } catch (Throwable ignore) { }
         }
-        boolean ascii = true;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
-            if (c < 0x20 || c > 0x7e) { ascii = false; break; }
-        }
         if (ascii) return inputSlot(slot, "text", quote(text.replace(" ", "%s")));
-        // 优先走 vsui 无障碍 ACTION_SET_TEXT（完美支持中文/符号且不依赖剪贴板/输入法粘贴）
-        try {
-            Slot s0 = getSlot(slot);
-            if (s0 != null && s0.displayId >= 0) {
-                ensureSlotDisplaySynced(s0.slot);
-                String stRes = VsUi.setText(s0.activeDisplay(), text);
-                if (stRes != null && stRes.contains("\"ok\":true")) {
-                    return "{\"ok\":true,\"via\":\"a11y_set_text\"}";
-                }
-            }
-        } catch (Throwable ignore) { }
-        try {
-            final String clipText = text;
-            final Throwable[] clipErr = new Throwable[1];
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-            new Handler(Looper.getMainLooper()).post(new Runnable() {
-                @Override public void run() {
-                    try {
-                        ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("amoo-vs", clipText));
-                    } catch (Throwable t) {
-                        clipErr[0] = t;
-                    } finally {
-                        latch.countDown();
+        synchronized (CLIPBOARD_LOCK) {
+            try {
+                final String clipText = text;
+                final Throwable[] clipErr = new Throwable[1];
+                final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("amoo-vs", clipText));
+                        } catch (Throwable t) {
+                            clipErr[0] = t;
+                        } finally {
+                            latch.countDown();
+                        }
                     }
-                }
-            });
-            latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS);
-            if (clipErr[0] != null) throw clipErr[0];
-        } catch (Throwable t) {
-            return "{\"ok\":false,\"error\":\"写剪贴板失败: " + esc(String.valueOf(t)) + "\"}";
+                });
+                latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (clipErr[0] != null) throw clipErr[0];
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":\"写剪贴板失败: " + esc(String.valueOf(t)) + "\"}";
+            }
+            String r = inputSlot(slot, "keyevent", "279");
+            try { Thread.sleep(100L); } catch (InterruptedException ignore) { }
+            if (r.indexOf("\"ok\":true") < 0) return r;
+            return "{\"ok\":true,\"via\":\"clipboard+paste\"}";
         }
-        String r = inputSlot(slot, "keyevent", "279");
-        if (r.indexOf("\"ok\":true") < 0) return r;
-        return "{\"ok\":true,\"via\":\"clipboard+paste\"}";
     }
 
     static String pinch(int cx, int cy, int spread, int dur) { return pinch(0, cx, cy, spread, dur); }

@@ -397,14 +397,24 @@ public class VsUiInstr extends Instrumentation {
                 if (wins == null || wins.isEmpty()) { res.put("ok", false); res.put("error", "no windows on display " + display); return res; }
                 AccessibilityNodeInfo[] holder = new AccessibilityNodeInfo[1];
                 int[] bestScore = new int[]{-1};
-                for (AccessibilityWindowInfo w : wins) {
-                    if (w == null) continue;
-                    AccessibilityNodeInfo root = w.getRoot();
-                    if (root == null) continue;
-                    try {
-                        findEditableCandidate(root, 0, holder, bestScore);
-                    } finally {
-                        try { root.recycle(); } catch (Throwable ignore) { }
+                for (int pass = 0; pass < 2 && holder[0] == null; pass++) {
+                    boolean visOnly = (pass == 0);
+                    for (AccessibilityWindowInfo w : wins) {
+                        if (w == null) continue;
+                        AccessibilityNodeInfo root = w.getRoot();
+                        if (root == null) continue;
+                        try {
+                            findEditableCandidate(root, 0, visOnly, holder, bestScore);
+                        } finally {
+                            try { root.recycle(); } catch (Throwable ignore) { }
+                        }
+                    }
+                }
+                if ((display == 0 || display < 0) && holder[0] == null) {
+                    AccessibilityNodeInfo activeRoot = ua.getRootInActiveWindow();
+                    if (activeRoot != null) {
+                        try { findEditableCandidate(activeRoot, 0, false, holder, bestScore); }
+                        finally { try { activeRoot.recycle(); } catch (Throwable ignore) { } }
                     }
                 }
                 best = holder[0];
@@ -430,9 +440,9 @@ public class VsUiInstr extends Instrumentation {
         }
     }
 
-    private void findEditableCandidate(AccessibilityNodeInfo n, int depth,
+    private void findEditableCandidate(AccessibilityNodeInfo n, int depth, boolean visibleOnly,
                                        AccessibilityNodeInfo[] best, int[] bestScore) {
-        if (n == null || depth > MAX_WALK_DEPTH || !n.isVisibleToUser()) return;
+        if (n == null || depth > MAX_WALK_DEPTH || (visibleOnly && !n.isVisibleToUser())) return;
         Rect r = new Rect();
         n.getBoundsInScreen(r);
         if (r.width() > 2 && r.height() > 2 && r.right > 0 && r.bottom > 0 && n.isEditable() && n.isEnabled()) {
@@ -451,7 +461,7 @@ public class VsUiInstr extends Instrumentation {
         for (int i = 0; i < c; i++) {
             AccessibilityNodeInfo ch = n.getChild(i);
             if (ch != null) {
-                try { findEditableCandidate(ch, depth + 1, best, bestScore); }
+                try { findEditableCandidate(ch, depth + 1, visibleOnly, best, bestScore); }
                 finally { try { ch.recycle(); } catch (Throwable ignore) { } }
             }
         }

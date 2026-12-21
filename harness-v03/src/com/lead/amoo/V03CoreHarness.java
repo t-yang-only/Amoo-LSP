@@ -527,6 +527,16 @@ public final class V03CoreHarness {
                 && "vision".equals(fused.getJSONObject(2).optString("src"))
                 && "服务".equals(fused.getJSONObject(2).optString("t")), fused.toString());
 
+        // ---- 24. Virtual-screen vs Physical-screen Conflict Policy (微信冲突礼让 + 主页键自动恢复) ----
+        check("conflict_none_on_virtual", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 46, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_NONE, "");
+        check("conflict_none_in_real_takeover", RealScreenPolicy.evaluateVirtualConflict(true, true, "com.tencent.mm", 0, "com.tencent.mm") == RealScreenPolicy.CONFLICT_NONE, "");
+        check("conflict_user_active_yield", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.tencent.mm") == RealScreenPolicy.CONFLICT_USER_ACTIVE, "");
+        check("conflict_user_home_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
+        check("conflict_user_other_app_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.eg.android.AlipayGphone") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
+        check("conflict_suppress_yank_after_launch", !RealScreenPolicy.shouldSuppressAutoYank(1000L, "com.tencent.mm", "com.tencent.mm")
+                && RealScreenPolicy.shouldSuppressAutoYank(5000L, "com.tencent.mm", "com.tencent.mm")
+                && !RealScreenPolicy.shouldSuppressAutoYank(5000L, "com.tencent.mm", "com.stepos.ailauncher"), "");
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

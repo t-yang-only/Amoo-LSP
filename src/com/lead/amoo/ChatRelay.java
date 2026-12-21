@@ -2834,6 +2834,8 @@ final class ChatRelay {
             if ("vs_see".equals(name)) return VsScreen.see(ctx, slot);
             if ("vs_nodes".equals(name)) {
                 VsScreen.ensureSlotDisplaySynced(slot);
+                VsScreen.ConflictOutcome co = VsScreen.resolveVirtualConflict(ctx, slot, 25000);
+                if (co.blocked) return co.errorJson;
                 return VsUi.dump(VsScreen.activeDisplay(slot));
             }
             if ("vs_close".equals(name)) {
