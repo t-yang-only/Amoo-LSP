@@ -30,7 +30,7 @@
 </div>
 
 > [!WARNING]
-> **Disclaimer**: Amoo-LSP is provided strictly for **educational, research, and personal device customization** on devices you own and authorize. Do not use it on unauthorized devices, for automated abuse, or in violation of applicable laws or app terms of service. All API requests sent to third-party endpoints (chat, AI reviewer, vision inspection, image generation, search) are billed and governed by your own provider. Use real-screen takeover, command execution, and payment-adjacent automation at your own risk — review actions and keep payment/password gates enabled.
+> **Disclaimer**: Amoo-LSP is provided strictly for **educational, research, and personal device customization** on devices you own and authorize. This project is **not affiliated with, endorsed by, or authorized by** StepOS, Amoo, OpenAI, Tavily, or any third-party app vendor. Do not use it on unauthorized devices, for automated abuse, or in violation of applicable laws or terms of service. Data sent to third-party endpoints (chat, AI reviewer, vision inspection, image generation, search) — including screenshots, prompts, commands, and local script bodies — leaves your device and is governed by your own provider (you are responsible for API costs, cross-border data compliance, and obtaining consent for any third-party personal data). Avoid using automation for payments, transfers, or sensitive account logins, and always verify critical actions manually.
 
 ---
 
@@ -236,7 +236,7 @@ Built-in 4-tab Obsidian Glass dashboard (`AuditActivity`) tracks every turn, too
 | Scenario | What Was Verified | Key Mechanism |
 | :--- | :--- | :--- |
 | **Official `auto` + AI Reviewer (`AI 只审批`)** | Official `auto` executes device tools (`fs_*`, `sys_cmd`, `vs_*`) via `stepclaw.exec` while a separate custom AI audits full commands/scripts and logs verdicts (`ALLOW` / `DENY` / `ASK_USER`). | `OfficialAutoBridge`, `AiReviewer`, `AuditStore` |
-| **Sparse-Tree Apps (WeChat / WebView)** | Parallel `VsUi.dump` + `VisionEye` (gridded `0.1–0.9` screenshot sent to your custom vision API) fuses `src: "both" \| "a11y" \| "vision"` elements for reliable tap &amp; UTF-8 input. | `VisionEye`, `VsUiDaemon`, `VsCmd` |
+| **Sparse-Tree Apps (WebView / Custom-Drawn UI)** | Parallel `VsUi.dump` + `VisionEye` (gridded `0.1–0.9` screenshot sent to your custom vision API) fuses `src: "both" \| "a11y" \| "vision"` elements for reliable tap &amp; UTF-8 input. | `VisionEye`, `VsUiDaemon`, `VsCmd` |
 | **Same-App Conflict Yield &amp; Auto-Recovery** | Opening the same app on physical display 0 while a VD slot runs yields politely with a floating badge, then automatically reclaims it back to the virtual display once you press Home (`conflictRecovered=true`). | `VsScreen.resolveVirtualConflict`, `FloatWin` |
 | **Real-Screen Form Takeover &amp; Migration** | Fills forms directly on `displayId=0` using atomic `ACTION_SET_TEXT`, and migrates the task to a standby virtual display seamlessly if the user leaves the app (`migratedToVirtual=true`). | `vs_attach_real`, `RealScreenPolicy` |
 | **Payment &amp; Password Wait Gate** | Intercepts final payment buttons when authorization is incomplete and pauses on password/PIN/OTP fields with a pulsing `!` attention badge until user taps `已完成，继续`. | `vs_wait_user`, `UserWaitGate`, `FloatWin` |
@@ -337,13 +337,15 @@ adb shell am start -n com.lead.amoo/com.lead.amoo.SettingsActivity
 
 ---
 
-## 🔒 Security & Disclaimer
+## 🔒 Security, Disclaimer & Attribution
 
 - **No warranty**: This software is provided *"as is"*, without warranty of any kind, express or implied (see [MIT License](LICENSE)).
-- **User responsibility**: You are solely responsible for complying with local laws, app terms of service, and third-party API policies, as well as any charges or actions triggered by your configured models.
+- **No affiliation**: Amoo-LSP is an independent community project with no affiliation, sponsorship, or authorization from StepOS, Amoo, or any third-party app/API vendor mentioned for technical compatibility.
+- **Data egress &amp; ToS responsibility**: You are solely responsible for complying with local laws, data-protection / cross-border transfer rules (especially when screenshots or files contain third-party personal info), app terms of service (automation may trigger account risk controls or bans), and API billing. Avoid automating payments, transfers, or sensitive logins.
 - **No secrets in repo**: Never commit API keys, tokens, lockscreen PINs, or `.keystore` files.
 - **Local-only control plane**: `VsServer` binds strictly to `127.0.0.1` (`9100–9109`), and all `/vs/*` endpoints require the per-device `X-Amoo-Vs` header token.
 - **Cross-process config provider**: `ConfigProvider` (`com.lead.amoo.config`) is exported so the hooked target process can query settings across process boundaries; only install on personal trusted devices.
+- **Asset attribution**: `docs/images/banner.svg`, `docs/images/icon.png` (derived from `res/`), and sanitized UI showcase screenshots are original assets created for this repository and released under the [MIT License](LICENSE).
 
 ---
 
