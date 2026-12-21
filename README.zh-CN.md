@@ -25,7 +25,8 @@
 [实测案例](#-实测功能案例) ·
 [构建与验证](#-环境与构建) ·
 [安装配置](#-安装与-lsposed-配置) ·
-[Releases](https://github.com/t-yang-only/Amoo-LSP/releases/tag/v0.3)
+[Releases](https://github.com/t-yang-only/Amoo-LSP/releases/tag/v0.3) ·
+[**English**](README.md)
 
 </div>
 

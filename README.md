@@ -24,7 +24,8 @@
 [Build](#-prerequisites--building) ·
 [Verify](#-offline-verification-suite) ·
 [Install](#-installation--lsposed-setup) ·
-[Releases](https://github.com/t-yang-only/Amoo-LSP/releases/tag/v0.3)
+[Releases](https://github.com/t-yang-only/Amoo-LSP/releases/tag/v0.3) ·
+[**简体中文**](README.zh-CN.md)
 
 </div>
 
