@@ -113,6 +113,7 @@ public class Hook implements IXposedHookLoadPackage {
         }
         if ("com.stepos.ability".equals(lpparam.packageName)) {
             XposedBridge.log(TAG + ": loading pkg=" + lpparam.packageName + " proc=" + lpparam.processName);
+            AbilityBusBridge.install(lpparam.classLoader);
             AbilityGate.install(lpparam.classLoader);
             return;
         }

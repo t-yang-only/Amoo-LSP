@@ -112,6 +112,17 @@ final class VsUi {
         return httpGet("http://127.0.0.1:9300/click?display=" + displayId + "&x=" + x + "&y=" + y, 5000);
     }
 
+    /** 请求 vsui 用无障碍 ACTION_SET_TEXT 直接写入 UTF-8 文本（支持中文/符号，无需剪贴板）。 */
+    static String setText(int displayId, String text) {
+        try {
+            String q = "http://127.0.0.1:9300/set_text?display=" + displayId
+                    + "&text=" + URLEncoder.encode(text == null ? "" : text, "UTF-8");
+            return httpGet(q, 5000);
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
     /** 精准判断物理主屏(displayId=0, type=INTERNAL)是否亮屏，不受同行 VIRTUAL viewport 影响。 */
     static boolean screenAwake() {
         try {

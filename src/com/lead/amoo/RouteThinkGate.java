@@ -177,21 +177,61 @@ final class RouteThinkGate {
     private static void hookOfficialThinking(ClassLoader cl) {
         try {
             Class<?> bindingCls = Class.forName(C_CLAW_BINDING, false, cl);
-            Class<?> msgCls = Class.forName(C_AGENTBUS_MSG, false, cl);
+            final Class<?> msgCls = Class.forName(C_AGENTBUS_MSG, false, cl);
             Class<?> contCls = Class.forName(C_CONTINUATION, false, cl);
             Method m = bindingCls.getDeclaredMethod("O", String.class, msgCls, String.class, Long.class, contCls);
             m.setAccessible(true);
+            Method mGetContent = null;
+            Method mCopyDefault = null;
+            try {
+                mGetContent = msgCls.getDeclaredMethod("getContent");
+                mGetContent.setAccessible(true);
+            } catch (Throwable ignore) { }
+            for (Method cm : msgCls.getDeclaredMethods()) {
+                if ("copy$default".equals(cm.getName()) && cm.getParameterTypes().length == 11) {
+                    cm.setAccessible(true);
+                    mCopyDefault = cm;
+                    break;
+                }
+            }
+            final Method fGetContent = mGetContent;
+            final Method fCopyDefault = mCopyDefault;
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
                     try {
                         if (p.args == null || p.args.length < 3) return;
-                        String level = Store.str(Hook.cfg(), Store.K_THINK, "follow");
+                        JSONObject cfg = Hook.cfg();
+                        String level = Store.str(cfg, Store.K_THINK, "follow");
                         String mapped = mapOfficialThinking(level);
-                        if (mapped == null) return;
-                        Object old = p.args[2];
-                        p.args[2] = mapped;
-                        XposedBridge.log("AmooLsp: official chat.send thinking " + old + " -> " + mapped + " (cfg=" + level + ")");
+                        if (mapped != null) {
+                            Object old = p.args[2];
+                            p.args[2] = mapped;
+                            XposedBridge.log("AmooLsp: official chat.send thinking " + old + " -> " + mapped + " (cfg=" + level + ")");
+                        }
+                        // Wire-only capability guide injection once per official auto session (never mutates UI bubble)
+                        boolean vsOn = Store.bool(cfg, Store.K_VS_SERVER, false);
+                        if (vsOn && p.args[1] != null && fGetContent != null && fCopyDefault != null) {
+                            String sid = p.args[0] instanceof String ? (String) p.args[0] : "";
+                            if (!OfficialAutoBridge.hasInjectedSession(sid)) {
+                                Object rawObj = fGetContent.invoke(p.args[1]);
+                                if (rawObj instanceof String) {
+                                    String rawText = (String) rawObj;
+                                    String aug = OfficialAutoBridge.augmentOfficialMessageContent(rawText, true, false);
+                                    if (aug != null && !aug.equals(rawText)) {
+                                        // Kotlin Message.copy$default bitmask 253 (0xFD): keep all fields except content (bit 1 = 0)
+                                        Object copied = fCopyDefault.invoke(null,
+                                                p.args[1], null, aug, null, null, null, null, null, null,
+                                                Integer.valueOf(253), null);
+                                        if (copied != null) {
+                                            p.args[1] = copied;
+                                            OfficialAutoBridge.markSessionInjected(sid);
+                                            XposedBridge.log("AmooLsp: official chat.send wire-injected device tools guide sid=" + sid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } catch (Throwable t) {
                         Hook.log("officialThinking", t);
                     }

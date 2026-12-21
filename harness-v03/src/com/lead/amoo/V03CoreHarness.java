@@ -288,7 +288,7 @@ public final class V03CoreHarness {
         // ---- 13. Official auto bridge: AbilityGate arg parser & ChatRelay direct slash commands ----
         Map<String, Object> abArgs = new HashMap<String, Object>();
         abArgs.put("invokeParamsJson", "{\"method\":\"fs_move\",\"params\":{\"from\":\"Download/a.txt\",\"to\":\"Documents/\"}}");
-        String[] parsedAb = AbilityGate.extractMethodAndParams(abArgs);
+        String[] parsedAb = AbilityBusBridge.extractMethodAndParams(abArgs);
         check("ability_extract_method", "fs_move".equals(parsedAb[0]) && parsedAb[1].contains("Download/a.txt"),
                 parsedAb[0] + " / " + parsedAb[1]);
         check("ability_custom_names", AbilityGate.isCustomToolName("fs_move")
@@ -372,6 +372,55 @@ public final class V03CoreHarness {
                 && !RealScreenPolicy.canForceStopPackage("com.android.systemui")
                 && !RealScreenPolicy.canForceStopPackage("com.lead.amoo")
                 && !RealScreenPolicy.canForceStopPackage("com.lead.vsui"), "");
+
+        // ---- 20. Official auto bridge (stepclaw.exec wire guide, compact nodes, tool labels) ----
+        OfficialAutoBridge.resetSessionsForTest();
+        String userPrompt = "打开淘宝看看我最近一个月的消费";
+        String aug1 = OfficialAutoBridge.augmentOfficialMessageContent(userPrompt, true, false);
+        check("official_aug_preserves_prefix", aug1 != null && aug1.startsWith(userPrompt)
+                && aug1.contains(OfficialAutoBridge.GUIDE_MARKER)
+                && aug1.contains("stepclaw.exec") && aug1.contains(".amoo_tool.py"), "");
+        String augDisabled = OfficialAutoBridge.augmentOfficialMessageContent(userPrompt, false, false);
+        check("official_aug_disabled_noop", userPrompt.equals(augDisabled), "");
+        String augDup = OfficialAutoBridge.augmentOfficialMessageContent(aug1, true, false);
+        check("official_aug_no_double_marker", aug1.equals(augDup), "");
+        check("official_sid_dedup_first", !OfficialAutoBridge.hasInjectedSession("sid-1")
+                && OfficialAutoBridge.markSessionInjected("sid-1")
+                && OfficialAutoBridge.hasInjectedSession("sid-1")
+                && !OfficialAutoBridge.markSessionInjected("sid-1"), "");
+
+        String compactRaw = "{\"ok\":true,\"nodes\":["
+                + "{\"text\":\"\",\"desc\":\"\",\"id\":\"root\",\"clickable\":false,\"bounds\":[0,0,1200,2670]},"
+                + "{\"text\":\"我的淘宝\",\"desc\":\"我的淘宝\",\"id\":\"tab_my\",\"clickable\":true,\"bounds\":[960,2480,1180,2640]},"
+                + "{\"text\":\"我的淘宝\",\"desc\":\"\",\"id\":\"tab_my_tv\",\"clickable\":false,\"parentClickable\":true,\"bounds\":[965,2485,1175,2635]},"
+                + "{\"text\":\"实付款 ¥128.50\",\"desc\":\"\",\"id\":\"price\",\"clickable\":false,\"bounds\":[100,400,500,460]},"
+                + "{\"text\":\"隐藏\",\"desc\":\"\",\"id\":\"zero\",\"clickable\":true,\"bounds\":[0,0,0,0]}"
+                + "]}";
+        JSONObject compactObj = OfficialAutoBridge.compactNodesSummary(compactRaw, 1200, 2670, 20);
+        JSONArray cNodes = compactObj.optJSONArray("nodes");
+        check("official_compact_filters_and_dedups", compactObj.optBoolean("ok", false)
+                && cNodes != null && cNodes.length() == 2
+                && "实付款 ¥128.50".equals(cNodes.optJSONObject(0).optString("t"))
+                && "我的淘宝".equals(cNodes.optJSONObject(1).optString("t"))
+                && cNodes.optJSONObject(1).optInt("c") == 1
+                && cNodes.optJSONObject(1).optDouble("fx", 0.0) > 0.85
+                && cNodes.optJSONObject(1).optDouble("fy", 0.0) > 0.90, compactObj.toString());
+
+        String lblList = OfficialAutoBridge.resolveOfficialToolLabel("nodes", "{\"action\":\"list\"}");
+        check("official_lbl_nodes_list", "发现手机节点".equals(lblList), String.valueOf(lblList));
+        String lblTap = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
+                "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"command\\\":[\\\"python3\\\",\\\"/root/.openclaw/workspace/.amoo_tool.py\\\",\\\"vs_tap\\\",\\\"{\\\\\\\"text\\\\\\\":\\\\\\\"我的淘宝\\\\\\\"}\\\"]}\"}");
+        check("official_lbl_bridge_tap", "点击控件 · 我的淘宝".equals(lblTap), String.valueOf(lblTap));
+        String lblFs = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
+                "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"command\\\":[\\\"python3\\\",\\\"/root/.openclaw/workspace/.amoo_tool.py\\\",\\\"fs_list\\\",\\\"{\\\\\\\"path\\\\\\\":\\\\\\\"Download\\\\\\\"}\\\"]}\"}");
+        check("official_lbl_bridge_fs", "列出文件 · Download".equals(lblFs), String.valueOf(lblFs));
+        String lblScLs = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
+                "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"tool\\\":\\\"ls\\\",\\\"paths\\\":[\\\"/sdcard/Download\\\"]}\"}");
+        check("official_lbl_stepclaw_ls", "列出文件 · Download".equals(lblScLs), String.valueOf(lblScLs));
+        String pyBridge = OfficialAutoBridge.buildToolBridgePythonScript();
+        check("official_bridge_py_clean", pyBridge.contains("/vs/tool") && pyBridge.contains("X-Amoo-Vs")
+                && pyBridge.contains("'compact': True") && !pyBridge.contains("sk-"), "");
+        check("official_b64_roundtrip", "aGVsbG8=".equals(OfficialAutoBridge.encodeBase64("hello".getBytes("UTF-8"))), "");
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

@@ -200,8 +200,13 @@ final class ToolUiGate {
                                         String arg = argSummary(a0, nm);
                                         String want = arg.isEmpty() ? cn : cn + " · " + arg;
                                         if (!want.equals(dnStr)) df.set(r, want);
-                                    } else if (dnStr.isEmpty() || "null".equals(dnStr)) {
-                                        df.set(r, "手机操作");
+                                    } else {
+                                        String offLabel = OfficialAutoBridge.resolveOfficialToolLabel(nm, readFieldStr(a0, "parameter"));
+                                        if (offLabel != null && !offLabel.isEmpty()) {
+                                            if (!offLabel.equals(dnStr)) df.set(r, offLabel);
+                                        } else if (dnStr.isEmpty() || "null".equals(dnStr)) {
+                                            df.set(r, "手机操作");
+                                        }
                                     }
                                 }
                             }
@@ -220,7 +225,9 @@ final class ToolUiGate {
                     try {
                         Object r = p.getResult();
                         if (r == null || String.valueOf(r).trim().isEmpty()) {
-                            String cn = cnName(String.valueOf(f(p.thisObject, "name")));
+                            String nm = String.valueOf(f(p.thisObject, "name"));
+                            String cn = cnName(nm);
+                            if (cn == null) cn = OfficialAutoBridge.resolveOfficialToolLabel(nm, f(p.thisObject, "parameter"));
                             p.setResult(cn != null ? cn : "手机操作");
                         }
                     } catch (Throwable ignore) { }

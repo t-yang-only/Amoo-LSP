@@ -1071,9 +1071,35 @@ final class VsScreen {
             if (c < 0x20 || c > 0x7e) { ascii = false; break; }
         }
         if (ascii) return inputSlot(slot, "text", quote(text.replace(" ", "%s")));
+        // 优先走 vsui 无障碍 ACTION_SET_TEXT（完美支持中文/符号且不依赖剪贴板/输入法粘贴）
         try {
-            ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(ClipData.newPlainText("amoo-vs", text));
+            Slot s0 = getSlot(slot);
+            if (s0 != null && s0.displayId >= 0) {
+                ensureSlotDisplaySynced(s0.slot);
+                String stRes = VsUi.setText(s0.activeDisplay(), text);
+                if (stRes != null && stRes.contains("\"ok\":true")) {
+                    return "{\"ok\":true,\"via\":\"a11y_set_text\"}";
+                }
+            }
+        } catch (Throwable ignore) { }
+        try {
+            final String clipText = text;
+            final Throwable[] clipErr = new Throwable[1];
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            new Handler(Looper.getMainLooper()).post(new Runnable() {
+                @Override public void run() {
+                    try {
+                        ClipboardManager cm = (ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+                        if (cm != null) cm.setPrimaryClip(ClipData.newPlainText("amoo-vs", clipText));
+                    } catch (Throwable t) {
+                        clipErr[0] = t;
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(2000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (clipErr[0] != null) throw clipErr[0];
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"写剪贴板失败: " + esc(String.valueOf(t)) + "\"}";
         }

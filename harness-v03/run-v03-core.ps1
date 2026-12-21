@@ -23,7 +23,7 @@ $realFiles = @(
     "Store.java", "RouteThinkGate.java", "ModelApi.java", "KbStore.java",
     "SuExec.java", "FsTools.java", "PermissionGate.java",
     "RealScreenPolicy.java", "UserWaitGate.java", "AskUserGate.java",
-    "VsUi.java", "VsCmd.java", "AbilityGate.java", "ChatRelay.java"
+    "VsUi.java", "VsCmd.java", "AbilityGate.java", "AbilityBusBridge.java", "OfficialAutoBridge.java", "ChatRelay.java"
 )
 foreach ($rf in $realFiles) {
     $srcPath = Join-Path $mod ("src\com\lead\amoo\" + $rf)

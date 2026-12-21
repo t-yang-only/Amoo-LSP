@@ -69,6 +69,19 @@ final class SuExec {
         return execBounded(pb, stdinBytes, timeoutMs, maxBytes, "amoo-su");
     }
 
+    /**
+     * Execute a root shell command in the global init mount namespace (su -mm -c) so paths under
+     * other apps' /data/data/<pkg> (hidden by Android AppDataIsolation) are accessible.
+     */
+    static Result runMountMaster(String cmd, long timeoutMs) throws Exception {
+        try {
+            ProcessBuilder pb = new ProcessBuilder("su", "-mm", "-c", cmd).redirectErrorStream(true);
+            Result r = execBounded(pb, null, timeoutMs, DEFAULT_MAX_BYTES, "amoo-su-mm");
+            if (!r.timedOut && r.code == 0) return r;
+        } catch (Throwable ignore) { }
+        return run("nsenter -t 1 -m -- sh -c " + shQuote(cmd), timeoutMs, DEFAULT_MAX_BYTES);
+    }
+
     private static Result execBounded(ProcessBuilder pb, final byte[] stdinBytes, long timeoutMs, final int maxBytes, String threadPrefix) throws Exception {
         long limitMs = timeoutMs > 0 ? timeoutMs : DEFAULT_TIMEOUT_MS;
         final int cap = maxBytes > 0 ? maxBytes : DEFAULT_MAX_BYTES;

@@ -358,6 +358,78 @@ public class VsUiInstr extends Instrumentation {
         }
     }
 
+    /** 通过无障碍 ACTION_SET_TEXT 直接向焦点（或首个可编辑）输入框写入 UTF-8 文本（支持中文/符号，不污染剪贴板）。 */
+    private JSONObject performSetText(int display, String text) {
+        JSONObject res = new JSONObject();
+        synchronized (mUaLock) {
+            AccessibilityNodeInfo best = null;
+            try {
+                UiAutomation ua = ensureUiAutomation();
+                if (ua == null) { res.put("ok", false); res.put("error", "no UiAutomation"); return res; }
+                List<AccessibilityWindowInfo> wins = windowsForDisplay(ua, display);
+                if (wins == null || wins.isEmpty()) { res.put("ok", false); res.put("error", "no windows on display " + display); return res; }
+                AccessibilityNodeInfo[] holder = new AccessibilityNodeInfo[1];
+                int[] bestScore = new int[]{-1};
+                for (AccessibilityWindowInfo w : wins) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo root = w.getRoot();
+                    if (root == null) continue;
+                    try {
+                        findEditableCandidate(root, 0, holder, bestScore);
+                    } finally {
+                        try { root.recycle(); } catch (Throwable ignore) { }
+                    }
+                }
+                best = holder[0];
+                if (best == null) {
+                    res.put("ok", false);
+                    res.put("error", "no editable node on display " + display);
+                    return res;
+                }
+                Bundle args = new Bundle();
+                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text == null ? "" : text);
+                boolean ok = best.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                res.put("ok", ok);
+                res.put("method", "a11y_set_text");
+                res.put("displayId", display);
+                res.put("id", best.getViewIdResourceName() == null ? "" : best.getViewIdResourceName());
+                return res;
+            } catch (Throwable t) {
+                try { res.put("ok", false); res.put("error", String.valueOf(t)); } catch (Throwable ignore) { }
+                return res;
+            } finally {
+                if (best != null) try { best.recycle(); } catch (Throwable ignore) { }
+            }
+        }
+    }
+
+    private void findEditableCandidate(AccessibilityNodeInfo n, int depth,
+                                       AccessibilityNodeInfo[] best, int[] bestScore) {
+        if (n == null || depth > MAX_WALK_DEPTH || !n.isVisibleToUser()) return;
+        Rect r = new Rect();
+        n.getBoundsInScreen(r);
+        if (r.width() > 2 && r.height() > 2 && r.right > 0 && r.bottom > 0 && n.isEditable() && n.isEnabled()) {
+            int score = 10;
+            if (n.isFocused()) score += 100;
+            if (n.isAccessibilityFocused()) score += 40;
+            String cls = String.valueOf(n.getClassName());
+            if (cls.contains("EditText")) score += 20;
+            if (score > bestScore[0]) {
+                if (best[0] != null) try { best[0].recycle(); } catch (Throwable ignore) { }
+                best[0] = AccessibilityNodeInfo.obtain(n);
+                bestScore[0] = score;
+            }
+        }
+        int c = n.getChildCount();
+        for (int i = 0; i < c; i++) {
+            AccessibilityNodeInfo ch = n.getChild(i);
+            if (ch != null) {
+                try { findEditableCandidate(ch, depth + 1, best, bestScore); }
+                finally { try { ch.recycle(); } catch (Throwable ignore) { } }
+            }
+        }
+    }
+
     /** 通过 UiAutomation.injectInputEvent 向指定 displayId 注入真实触摸点击（绕开部分 input -d 丢事件问题）。 */
     private JSONObject performInjectClick(int display, int x, int y) {
         JSONObject res = new JSONObject();
@@ -496,6 +568,9 @@ public class VsUiInstr extends Instrumentation {
                 int x = parseInt(q.get("x"), -1);
                 int y = parseInt(q.get("y"), -1);
                 o = performInjectClick(display, x, y);
+            } else if ("/set_text".equals(path)) {
+                String text = decode(q.get("text"));
+                o = performSetText(display, text);
             } else {
                 o = new JSONObject();
                 o.put("ok", true);

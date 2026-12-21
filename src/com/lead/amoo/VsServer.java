@@ -78,6 +78,7 @@ final class VsServer {
         }
         if (ss == null) { Log.i(TAG, "no free port 9100-9109"); return; }
         Log.i(TAG, "listening 127.0.0.1:" + port);
+        OfficialAutoBridge.provisionOpenClawBridge(port, token);
         final AtomicInteger seq = new AtomicInteger(1);
         ExecutorService pool = new ThreadPoolExecutor(
                 4, 24, 60L, TimeUnit.SECONDS,
@@ -177,6 +178,9 @@ final class VsServer {
             if (body != null && !body.trim().isEmpty() && body.trim().startsWith("{")) {
                 try { jb = new JSONObject(body); } catch (Throwable ignore) { }
             }
+            if ("/vs/tool".equals(path)) {
+                s.setSoTimeout(180000);
+            }
             respond(s, 200, route(ctx, path, p, jb));
         } catch (Throwable t) {
             try { respond(s, 500, "{\"ok\":false,\"error\":\"服务异常: " + VsScreen.esc(String.valueOf(t)) + "\"}"); } catch (Throwable ignore) { }
@@ -251,7 +255,7 @@ final class VsServer {
         if ("/vs/status".equals(path)) return VsScreen.status(slot);
         if ("/vs/list".equals(path)) return VsScreen.listJson();
 
-        // Unified tool dispatch + schema export for official auto AgentBus bridge & VsMcpService
+        // Unified tool dispatch + schema export for official auto bridge & VsMcpService
         if ("/vs/tools".equals(path)) return ChatRelay.exportToolsCatalogJson(ctx);
         if ("/vs/tool".equals(path)) {
             String name = arg(p, jb, "name");
@@ -262,7 +266,11 @@ final class VsServer {
             } else if (arg(p, jb, "args") != null) {
                 argsStr = arg(p, jb, "args");
             }
-            return ChatRelay.execTool(ctx, name == null ? "" : name.trim(), argsStr);
+            String toolNm = name == null ? "" : name.trim();
+            boolean compact = argBool(p, jb, "compact", false);
+            String rawOut = ChatRelay.execTool(ctx, toolNm, argsStr,
+                    arg(p, jb, "user_prompt"), arg(p, jb, "session_id"));
+            return compact ? formatCompactToolResponse(toolNm, argsStr, rawOut) : rawOut;
         }
 
         // ---- Direct Local Filesystem & System CLI Tools (Zero Virtual Display!) ----
@@ -448,4 +456,67 @@ final class VsServer {
     }
 
     private static String num(Map<String, String> p, String k) { return String.valueOf(n(p, k)); }
+
+    /**
+     * Post-processes /vs/tool responses when compact=true (used by official auto stepclaw.exec bridge):
+     * compacts raw accessibility node dumps and attaches fresh screen.nodes snapshots after UI actions
+     * so cloud official auto can navigate and click accurately in minimal round-trips.
+     */
+    private static String formatCompactToolResponse(String toolName, String argsJson, String rawOut) {
+        if (rawOut == null || rawOut.isEmpty()) return rawOut;
+        try {
+            int slot = 0;
+            try {
+                if (argsJson != null && argsJson.trim().startsWith("{")) {
+                    JSONObject a = new JSONObject(argsJson);
+                    String sl = a.optString("slot", "").trim();
+                    if (!sl.isEmpty()) slot = Integer.parseInt(sl);
+                }
+            } catch (Throwable ignore) { }
+
+            if ("vs_nodes".equals(toolName)) {
+                int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
+                int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
+                JSONObject compact = OfficialAutoBridge.compactNodesSummary(rawOut, sw, sh, 90);
+                compact.put("slot", slot > 0 ? slot : VsScreen.activeSlotId());
+                compact.put("displayId", VsScreen.activeDisplay(slot));
+                compact.put("screenW", sw);
+                compact.put("screenH", sh);
+                return compact.toString();
+            }
+
+            boolean attachScreen = "vs_see".equals(toolName)
+                    || "vs_open".equals(toolName)
+                    || "vs_attach_real".equals(toolName)
+                    || "vs_tap".equals(toolName)
+                    || "vs_swipe".equals(toolName)
+                    || "vs_type".equals(toolName)
+                    || "vs_key".equals(toolName);
+            if (!attachScreen) return rawOut;
+
+            JSONObject res = new JSONObject(rawOut);
+            if (!res.optBoolean("ok", false)) return rawOut;
+
+            if ("vs_open".equals(toolName) || "vs_attach_real".equals(toolName)) {
+                try { Thread.sleep(1000L); } catch (InterruptedException ignore) { }
+            } else if (!"vs_see".equals(toolName)) {
+                try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
+            }
+
+            VsScreen.ensureSlotDisplaySynced(slot);
+            int did = VsScreen.activeDisplay(slot);
+            if (did >= 0) {
+                int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
+                int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
+                String dump = VsUi.dump(did);
+                int cap = "vs_see".equals(toolName) ? 85 : 70;
+                JSONObject screen = OfficialAutoBridge.compactNodesSummary(dump, sw, sh, cap);
+                screen.put("displayId", did);
+                res.put("screen", screen);
+            }
+            return res.toString();
+        } catch (Throwable ignore) {
+            return rawOut;
+        }
+    }
 }

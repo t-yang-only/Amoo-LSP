@@ -2514,6 +2514,19 @@ final class ChatRelay {
         }
     }
 
+    static String execTool(Context ctx, String name, String argsJson, String userPrompt, String sessionId) {
+        String prevPrompt = TL_USER_PROMPT.get();
+        String prevSid = TL_SESSION_ID.get();
+        if (userPrompt != null && !userPrompt.isEmpty()) TL_USER_PROMPT.set(userPrompt);
+        if (sessionId != null && !sessionId.isEmpty()) TL_SESSION_ID.set(sessionId);
+        try {
+            return execTool(ctx, name, argsJson);
+        } finally {
+            if (prevPrompt == null) TL_USER_PROMPT.remove(); else TL_USER_PROMPT.set(prevPrompt);
+            if (prevSid == null) TL_SESSION_ID.remove(); else TL_SESSION_ID.set(prevSid);
+        }
+    }
+
     static String execTool(Context ctx, String name, String argsJson) {
         try {
             String permDenied = PermissionGate.checkOrPrompt(ctx, name, argsJson);
