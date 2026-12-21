@@ -371,7 +371,6 @@ final class VsCmd {
             Thread.sleep(700);
             VsScreen.inputSlot(slot, "tap", String.valueOf(Math.round(W * 0.7325f)), String.valueOf(Math.round(H * 0.9528f)));
             Thread.sleep(2000);
-            VsScreen.ensureOnVirtual(slot);
             return "{\"ok\":true,\"note\":\"已点 近1个月 + 交易成功 + 确认，等页面刷新\"}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
@@ -416,11 +415,37 @@ final class VsCmd {
                 }
             }
             if (pkg == null) return "{\"ok\":false,\"error\":\"app not found: " + VsScreen.esc(label) + "\"}";
+            boolean existedBefore = VsScreen.getSlot(slot) != null;
             String c = VsScreen.createSlot(ctx, slot, false, 0, 0, 0);
             int effSlot = slot;
             try { effSlot = new JSONObject(c).optInt("slot", slot); } catch (Throwable ignore) { }
             String l = VsScreen.launch(ctx, effSlot, pkg);
             Log.i(TAG, "open(slot=" + effSlot + ") " + pkg + " => " + c + " | " + l);
+            try {
+                JSONObject lj = new JSONObject(l);
+                if (!lj.optBoolean("ok", false)) {
+                    // 若刚新建的空槽因用户正在真屏占用同名应用而礼让中断，顺手清理空虚屏避免残留黑屏浮标
+                    if (!existedBefore && lj.optBoolean("conflict", false)) {
+                        VsScreen.Slot curSlot = VsScreen.getSlot(effSlot);
+                        if (curSlot != null && (curSlot.lastPkg == null || curSlot.lastPkg.isEmpty())) {
+                            VsScreen.closeSlot(ctx, effSlot, false, Boolean.FALSE);
+                        }
+                    }
+                    return l;
+                }
+                JSONObject out = new JSONObject();
+                out.put("ok", true);
+                out.put("slot", effSlot);
+                out.put("package", pkg);
+                out.put("create", new JSONObject(guard(c)));
+                out.put("launch", lj);
+                if (lj.optBoolean("conflictRecovered", false)) {
+                    out.put("conflictRecovered", true);
+                    out.put("conflictWaitedMs", lj.optLong("conflictWaitedMs", 0L));
+                    out.put("conflictNote", lj.optString("conflictNote", ""));
+                }
+                return out.toString();
+            } catch (Throwable ignore) { }
             return "{\"ok\":true,\"slot\":" + effSlot + ",\"package\":\"" + VsScreen.esc(pkg)
                     + "\",\"create\":" + guard(c) + ",\"launch\":" + guard(l) + "}";
         } catch (Throwable t) {

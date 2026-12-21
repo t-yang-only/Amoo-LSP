@@ -70,7 +70,7 @@ Amoo-LSP/
 │   └── MCP-CONTRACT.md       # Ability MCP 19-tool schema contract
 ├── harness/                  # AbilityGate offline JVM harness (35 cases + 4 mutation tests)
 ├── harness-chat/             # ChatGate, Coze Seam, MCP Shape/Ability/Demo offline JVM harnesses
-├── harness-v03/              # Core offline JVM unit tests (136 assertions on 19 real classes)
+├── harness-v03/              # Core offline JVM unit tests (137 assertions on 19 real classes)
 └── tools/                    # Offline guards, Coze shim, fake-adb tests, unified verify.ps1
 ```
 
@@ -121,7 +121,7 @@ Included offline verification gates:
   - `harness-chat/run-chat-harness.ps1`: `ChatGate` (14 assertions + 1 mutation test + key-drift check)
   - `harness-chat/run-seam.ps1`: `ChatGate` → local Coze HTTP/SSE seam (14 assertions)
   - `harness-chat/run-mcp-shape.ps1`, `run-mcp-ability.ps1`, `run-mcp-demo.ps1`: MCP JSON-RPC & binder bridge (54 assertions)
-  - `harness-v03/run-v03-core.ps1`: 19 real production classes (`Store`, `RouteThinkGate`, `ModelApi`, `KbStore`, `SuExec`, `FsTools`, `AuditStore`, `AiReviewer`, `VisionEye`, `PermissionGate`, `RealScreenPolicy`, `UserWaitGate`, `AskUserGate`, `VsUi`, `VsCmd`, `AbilityGate`, `AbilityBusBridge`, `OfficialAutoBridge`, `ChatRelay` — 136 assertions covering virtual-vs-real same-app conflict yield/reclaim policy, `AiReviewer` script-body extraction/redaction/decision parsing, `AuditStore` behavior/token/command aggregation/JSONL querying/export, `VisionEye` dual-channel a11y+vision fusion, official `auto` `stepclaw.exec` tool-bridge guide injection, compact reading-order screen nodes & Chinese step labels, real-screen background-to-virtual migration, optional `kill_app` close policy & core-package protection, incomplete payment & password field detection, `ask_user` choice parsing & continuation envelope, non-root file sandboxing, privilege-escalation blocking, 4-tier permission policies, dual-signal node/vision scoring, coordinate normalization, DSML leaked tool-call recovery, 64K context adaptation, loop compaction, UUID isolation, and multipart uploads)
+  - `harness-v03/run-v03-core.ps1`: 19 real production classes (`Store`, `RouteThinkGate`, `ModelApi`, `KbStore`, `SuExec`, `FsTools`, `AuditStore`, `AiReviewer`, `VisionEye`, `PermissionGate`, `RealScreenPolicy`, `UserWaitGate`, `AskUserGate`, `VsUi`, `VsCmd`, `AbilityGate`, `AbilityBusBridge`, `OfficialAutoBridge`, `ChatRelay` — 137 assertions covering virtual-vs-real same-app conflict yield/reclaim policy (including zero-steal pre-launch guard & display-0 visibility detection), `AiReviewer` script-body extraction/redaction/decision parsing, `AuditStore` behavior/token/command aggregation/JSONL querying/export, `VisionEye` dual-channel a11y+vision fusion, official `auto` `stepclaw.exec` tool-bridge guide injection, compact reading-order screen nodes & Chinese step labels, real-screen background-to-virtual migration, optional `kill_app` close policy & core-package protection, incomplete payment & password field detection, `ask_user` choice parsing & continuation envelope, non-root file sandboxing, privilege-escalation blocking, 4-tier permission policies, dual-signal node/vision scoring, coordinate normalization, DSML leaked tool-call recovery, 64K context adaptation, loop compaction, UUID isolation, and multipart uploads)
 - **Protocol & CLI Contract Tests**: `test-coze-shim` (14), `test-coze-sse` (9), `test-dev-check` (20), `test-device-day` (31), `test-shared-lib` (13)
 
 ---

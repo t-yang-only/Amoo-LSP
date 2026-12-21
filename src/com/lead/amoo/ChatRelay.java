@@ -1987,7 +1987,7 @@ final class ChatRelay {
             "- fs_read(path, max_chars?) / fs_write(path, content, append?)：直接读写本机文本文件；\n" +
             "- sys_cmd(cmd, timeout_sec?)：执行轻量本机命令（如磁盘空间 df -h、统计体积 du -sh、查看时间/系统信息/已安装应用等）。\n" +
             "第三方 App 图形界面操作工具（仅在无 CLI 手段、必须操作第三方 App 界面时使用）：\n" +
-            "- vs_open(app, slot?)：在后台虚拟屏中打开应用（不打扰用户当前屏幕）；\n" +
+            "- vs_open(app, slot?)：在后台虚拟屏中打开应用（不打扰用户当前屏幕；若返回 conflict=true 说明用户正在物理真屏亲自使用该应用，严禁反复调 vs_open 抢占，应礼貌告知用户待其返回主页后继续）；\n" +
             "- vs_attach_real(app?, slot?)：【真屏点击/填表接管】当用户明确让你帮忙填写当前屏幕的表格、或在真屏上直接操作某个应用时调用！直接接管物理真屏（displayId=0）点击/输入，并预建备用虚拟屏；一旦用户在任务中途切回桌面或切去其他应用，该页面会自动无缝迁入虚拟屏继续执行！\n" +
             "- vs_nodes(slot?)：读取当前界面可见控件树（已过滤隐藏/零尺寸节点，含 clickable/enabled/editable/password/focused/bounds）；\n" +
             "- vs_see(slot?)：截取实时画面并直接发送给你进行【视觉识别】！遇到 WebView 表格/图片/控件树节点不全（如课表、教务网页、下拉菜单、图表）时，务必调用 vs_see 看图识别全部文字，并可从图上 0.1~0.9 青色标尺读出坐标；\n" +

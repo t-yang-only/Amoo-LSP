@@ -75,16 +75,23 @@ final class RealScreenPolicy {
     }
 
     /**
-     * 虚拟屏与应用前台冲突判定（典型场景：虚拟屏正在操作微信，用户此时在真屏打开微信给文件传输助手发消息，再按主页键回到桌面）：
+     * 虚拟屏与应用前台冲突判定（典型场景：用户已在真屏打开微信，或虚拟屏操作微信中途用户打开微信给文件传输助手发消息，再按主页键回到桌面）：
      * - CONFLICT_NONE              ：任务仍在虚拟屏或未在真屏，无冲突；
-     * - CONFLICT_USER_ACTIVE       ：任务被用户切到真屏(display 0)且用户正在前台使用该应用 -> 必须礼让等待/暂停，绝不强抢；
-     * - CONFLICT_USER_LEFT_RECLAIM ：任务在真屏(display 0)，但用户已按主页键或切去其他应用 -> 可安全自动迁回虚拟屏恢复任务。
+     * - CONFLICT_USER_ACTIVE       ：任务在真屏(display 0)且可见或为前台顶层 -> 必须礼让等待/暂停，绝不强抢；
+     * - CONFLICT_USER_LEFT_RECLAIM ：任务在真屏(display 0)但已不可见且非前台顶层（用户已按主页键或切去其他全屏应用）-> 可安全无感迁回虚拟屏。
      */
     static int evaluateVirtualConflict(boolean isPulled, boolean isRealTakeover,
                                        String targetPkg, int taskDisplayId, String topDisplay0Pkg) {
+        return evaluateVirtualConflict(isPulled, isRealTakeover, targetPkg, taskDisplayId, false, topDisplay0Pkg);
+    }
+
+    static int evaluateVirtualConflict(boolean isPulled, boolean isRealTakeover,
+                                       String targetPkg, int taskDisplayId,
+                                       boolean taskVisibleOnDisp0, String topDisplay0Pkg) {
         if (isPulled || isRealTakeover) return CONFLICT_NONE;
         if (targetPkg == null || targetPkg.trim().isEmpty()) return CONFLICT_NONE;
         if (taskDisplayId != 0) return CONFLICT_NONE;
+        if (taskVisibleOnDisp0) return CONFLICT_USER_ACTIVE;
         String pkg = targetPkg.trim();
         if (topDisplay0Pkg != null && topDisplay0Pkg.trim().equals(pkg)) {
             return CONFLICT_USER_ACTIVE;
@@ -92,10 +99,18 @@ final class RealScreenPolicy {
         return CONFLICT_USER_LEFT_RECLAIM;
     }
 
-    /** 避免 ensureOnVirtual 在应用启动稳定期（2.5s）之后强抢用户已在真屏主动打开的同名应用。 */
-    static boolean shouldSuppressAutoYank(long elapsedSinceLaunchMs, String targetPkg, String topDisplay0Pkg) {
-        if (elapsedSinceLaunchMs <= LAUNCH_SETTLE_MS) return false;
+    /**
+     * 绝对防强抢底线：只要目标应用当前在物理真屏(display 0)可见或处于前台顶层，
+     * 或此前已成功运行在虚拟屏上（后续只能由用户主动切到真屏），任何时间都严禁自动强抢！
+     */
+    static boolean shouldSuppressAutoYank(boolean seenOnVirtual, boolean taskVisibleOnDisp0,
+                                          String targetPkg, String topDisplay0Pkg) {
+        if (seenOnVirtual || taskVisibleOnDisp0) return true;
         if (targetPkg == null || targetPkg.trim().isEmpty()) return false;
         return topDisplay0Pkg != null && topDisplay0Pkg.trim().equals(targetPkg.trim());
+    }
+
+    static boolean shouldSuppressAutoYank(long elapsedSinceLaunchMs, String targetPkg, String topDisplay0Pkg) {
+        return shouldSuppressAutoYank(false, false, targetPkg, topDisplay0Pkg);
     }
 }

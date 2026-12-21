@@ -94,6 +94,7 @@ final class VsScreen {
         volatile long latestAt = 0L;
         volatile String lastPkg = "";
         volatile long launchedAt = 0L;
+        volatile boolean seenOnVirtual = false;
         volatile boolean pulled = false;
         volatile boolean realTakeover = false;
         volatile boolean migratedToVirtual = false;
@@ -550,7 +551,46 @@ final class VsScreen {
             Intent it = ctx.getPackageManager().getLaunchIntentForPackage(cleanPkg);
             if (it == null) return "{\"ok\":false,\"error\":\"找不到可启动的入口: " + esc(cleanPkg) + "\"}";
             String comp = it.getComponent() == null ? "" : it.getComponent().flattenToShortString();
-            // Launch directly onto s.displayId with bounded timeout
+
+            // 1. 强防抢占前置检查：若用户当前正在真屏(display 0)使用该应用，严禁执行 am start 强抢！
+            //    改为礼让等待用户操作完按主页键/切换应用；若持续占用超时则安全中断。
+            ConflictOutcome pre = resolveVirtualConflictForPkg(ctx, s, cleanPkg, 25000);
+            if (pre.blocked) {
+                return pre.errorJson;
+            }
+
+            // 2. 若刚刚已由冲突礼让恢复迁入当前虚拟屏，或该应用原本就已在当前虚拟屏运行，直接复用，绝不重复 am start！
+            String[] locAfterPre = findTaskDisplay(cleanPkg);
+            if (locAfterPre != null && String.valueOf(s.displayId).equals(locAfterPre[1])) {
+                s.lastPkg = cleanPkg;
+                s.launchedAt = SystemClock.uptimeMillis();
+                s.seenOnVirtual = true;
+                return "{\"ok\":true,\"slot\":" + s.slot + ",\"package\":\"" + esc(cleanPkg)
+                        + "\",\"component\":\"" + esc(comp) + "\",\"displayId\":" + s.displayId
+                        + ",\"alreadyOnVirtual\":true"
+                        + (pre.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + pre.waitedMs
+                        + ",\"conflictNote\":\"" + esc(pre.note) + "\"") : "") + "}";
+            }
+
+            // 3. 若任务仍在后台 display 0（visible=false），优先用 move-stack 无感迁入虚拟屏，不打扰主屏！
+            if (locAfterPre != null && "0".equals(locAfterPre[1]) && !"1".equals(locAfterPre[2])) {
+                SuExec.run("/system/bin/am display move-stack " + locAfterPre[0] + " " + s.displayId, 5000L);
+                try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
+                String[] verifyLoc = findTaskDisplay(cleanPkg);
+                if (verifyLoc != null && String.valueOf(s.displayId).equals(verifyLoc[1])) {
+                    s.lastPkg = cleanPkg;
+                    s.launchedAt = SystemClock.uptimeMillis();
+                    s.seenOnVirtual = true;
+                    s.wantFreshFrame = true;
+                    return "{\"ok\":true,\"slot\":" + s.slot + ",\"package\":\"" + esc(cleanPkg)
+                            + "\",\"component\":\"" + esc(comp) + "\",\"displayId\":" + s.displayId
+                            + ",\"movedFromBackground\":true"
+                            + (pre.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + pre.waitedMs
+                            + ",\"conflictNote\":\"" + esc(pre.note) + "\"") : "") + "}";
+                }
+            }
+
+            // 4. 冷启动到目标虚拟屏（此时已确认用户不在物理真屏使用该应用）
             String cmd = "/system/bin/am start --display " + s.displayId + " -n " + comp;
             SuExec.Result sr = SuExec.run(cmd, 12000L);
             if (sr.timedOut || sr.code != 0 || sr.output.indexOf("Error") >= 0) {
@@ -558,13 +598,27 @@ final class VsScreen {
             }
             s.lastPkg = cleanPkg;
             s.launchedAt = SystemClock.uptimeMillis();
-            s.conflictRecovered = false;
-            // Ensure task stays on its target virtual display (2 quick checks, only moves if strayed)
-            for (int ei = 0; ei < 3; ei++) {
-                try { Thread.sleep(350); ensureOnVirtual(s.slot); } catch (Throwable ignore) { }
+            s.seenOnVirtual = false;
+            s.conflictRecovered = pre.recovered;
+
+            // 短暂确认应用已落到目标虚拟屏；一旦确认立刻退出，若中途被用户在真屏打开则绝不强抢！
+            for (int ei = 0; ei < 4; ei++) {
+                try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
+                String[] locNow = findTaskDisplay(cleanPkg);
+                if (locNow != null && String.valueOf(s.displayId).equals(locNow[1])) {
+                    s.seenOnVirtual = true;
+                    break;
+                }
+                if (locNow != null && "0".equals(locNow[1]) && "1".equals(locNow[2])) {
+                    // 用户在启动瞬间于真屏打开了该应用，绝不强抢！
+                    Log.i(TAG, "launch observed user foreground on display 0 for " + cleanPkg + ", aborting settle move");
+                    break;
+                }
             }
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"package\":\"" + esc(cleanPkg)
-                    + "\",\"component\":\"" + esc(comp) + "\",\"displayId\":" + s.displayId + "}";
+                    + "\",\"component\":\"" + esc(comp) + "\",\"displayId\":" + s.displayId
+                    + (pre.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + pre.waitedMs
+                    + ",\"conflictNote\":\"" + esc(pre.note) + "\"") : "") + "}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"启动失败: " + esc(String.valueOf(t)) + "\"}";
         }
@@ -578,7 +632,7 @@ final class VsScreen {
         return j < 0 ? s.substring(i) : s.substring(i, j);
     }
 
-    /** 查询指定包名的 RootTask 所在位置：[rootTaskId, displayIdStr]；未运行返回 null。 */
+    /** 查询指定包名的 RootTask 所在位置：[rootTaskId, displayIdStr, visible("1"/"0")]；未运行返回 null。 */
     static String[] findTaskDisplay(String pkg) {
         if (pkg == null || pkg.trim().isEmpty()) return null;
         String clean = pkg.trim();
@@ -586,24 +640,31 @@ final class VsScreen {
             SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
             if (sr.timedOut || sr.output == null) return null;
             String root = null, disp = null;
+            String[] fallbackMatch = null;
             for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     root = between(line, "RootTask id=", " ");
                     disp = between(line, "displayId=", " ");
                     continue;
                 }
-                if (root != null && line.contains("taskId=") && line.contains(" " + clean + "/")) {
-                    return new String[]{root.trim(), disp == null ? "-1" : disp.trim()};
+                if (root != null && line.contains("taskId=")
+                        && (line.contains(" " + clean + "/") || line.contains("ComponentInfo{" + clean + "/"))) {
+                    String vis = line.contains("visible=true") ? "1" : "0";
+                    String[] hit = new String[]{root.trim(), disp == null ? "-1" : disp.trim(), vis};
+                    // 优先返回 display 0 上可见任务（防多任务/分屏遗漏用户前台）
+                    if ("0".equals(hit[1]) && "1".equals(vis)) return hit;
+                    if (fallbackMatch == null) fallbackMatch = hit;
                 }
             }
+            return fallbackMatch;
         } catch (Throwable ignore) { }
         return null;
     }
 
     /**
      * 虚拟屏与物理真屏同名应用冲突自动调度器：
-     * 1. 若用户在真屏(display 0)打开了同一应用并正在前台使用 -> 绝不强抢，挂起悬浮提示并礼让等待（最多 maxWaitMs）；
-     * 2. 一旦用户按主页键或切去其他应用 -> 立刻无感迁回原虚拟屏并标记 conflictRecovered=true，提醒 AI 重新观察页面；
+     * 1. 若用户在真屏(display 0)打开了同一应用并可见/在前台 -> 绝不强抢，挂起悬浮提示并礼让等待（最多 maxWaitMs）；
+     * 2. 一旦用户按主页键或切去其他全屏应用（连续两次轮询确认稳定离开）-> 立刻无感迁回原虚拟屏并标记 conflictRecovered=true；
      * 3. 若超过 maxWaitMs 用户仍在真屏使用 -> 安全礼让中断本次操作，返回结构化 conflict JSON。
      */
     static ConflictOutcome resolveVirtualConflict(Context ctx, int slot, int maxWaitMs) {
@@ -611,28 +672,37 @@ final class VsScreen {
         if (s == null || s.displayId < 0 || s.pulled || s.realTakeover) {
             return new ConflictOutcome(true, false, false, 0L, "", "");
         }
-        String pkg = s.lastPkg;
-        if (pkg == null || pkg.trim().isEmpty()) {
+        return resolveVirtualConflictForPkg(ctx, s, s.lastPkg, maxWaitMs);
+    }
+
+    static ConflictOutcome resolveVirtualConflictForPkg(Context ctx, Slot s, String targetPkg, int maxWaitMs) {
+        if (s == null || s.displayId < 0 || s.pulled || s.realTakeover) {
             return new ConflictOutcome(true, false, false, 0L, "", "");
         }
+        if (targetPkg == null || targetPkg.trim().isEmpty()) {
+            return new ConflictOutcome(true, false, false, 0L, "", "");
+        }
+        String pkg = targetPkg.trim();
         String[] loc = findTaskDisplay(pkg);
         if (loc == null) {
             return new ConflictOutcome(true, false, false, 0L, "", "");
         }
         int taskDisp = -1;
         try { taskDisp = Integer.parseInt(loc[1]); } catch (Throwable ignore) { }
+        boolean taskVis = "1".equals(loc[2]);
         String top0 = topResumedPkgOnDisplay0();
-        int state = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, taskDisp, top0);
+        int state = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, taskDisp, taskVis, top0);
         if (state == RealScreenPolicy.CONFLICT_NONE) {
             return new ConflictOutcome(true, false, false, 0L, "", "");
         }
 
         if (state == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM) {
             try { SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+            s.seenOnVirtual = true;
             s.conflictRecovered = true;
             s.wantFreshFrame = true;
             try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
-            String note = "检测到 " + pkg + " 此前被切到真屏且用户已离开/回到主页，已自动迁回虚拟屏(slot=" + s.slot + ")继续；页面可能已变化，请先确认界面";
+            String note = "检测到 " + pkg + " 此前在真屏且用户已离开/回到主页，已自动迁回虚拟屏(slot=" + s.slot + ")继续；页面可能已变化，请先确认界面";
             Log.i(TAG, "conflict auto-reclaimed immediately slot=" + s.slot + " pkg=" + pkg + " -> displayId=" + s.displayId);
             try {
                 AuditStore.recordAction(ctx, "virtual_conflict", "", "", "conflict_reclaim",
@@ -644,7 +714,8 @@ final class VsScreen {
         // CONFLICT_USER_ACTIVE: 礼让等待用户操作结束（例如给文件传输助手发完 123 后按主页键），绝不强抢用户前台！
         long t0 = SystemClock.uptimeMillis();
         int waitCap = Math.max(2000, Math.min(maxWaitMs > 0 ? maxWaitMs : 25000, 60000));
-        Log.i(TAG, "conflict detected: user active on display 0 in " + pkg + ", yielding slot=" + s.slot + " up to " + waitCap + "ms");
+        int leftConfirmStreak = 0;
+        Log.i(TAG, "conflict detected: user active on display 0 in " + pkg + " (vis=" + taskVis + " top0=" + top0 + "), yielding slot=" + s.slot + " up to " + waitCap + "ms");
         try {
             if (ctx != null) {
                 FloatWin.setAttention(ctx, "conflict", "真屏占用暂停",
@@ -657,21 +728,25 @@ final class VsScreen {
                     return new ConflictOutcome(false, false, true, SystemClock.uptimeMillis() - t0,
                             "虚拟屏已关闭", "{\"ok\":false,\"conflict\":true,\"error\":\"虚拟屏已关闭\"}");
                 }
-                try { Thread.sleep(500L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+                try { Thread.sleep(450L); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
                 String[] curLoc = findTaskDisplay(pkg);
                 if (curLoc == null) {
                     return new ConflictOutcome(true, false, false, SystemClock.uptimeMillis() - t0, "", "");
                 }
                 int curDisp = -1;
                 try { curDisp = Integer.parseInt(curLoc[1]); } catch (Throwable ignore) { }
+                boolean curVis = "1".equals(curLoc[2]);
                 String curTop0 = topResumedPkgOnDisplay0();
-                int st = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, curDisp, curTop0);
+                int st = RealScreenPolicy.evaluateVirtualConflict(s.pulled, s.realTakeover, pkg, curDisp, curVis, curTop0);
                 if (st == RealScreenPolicy.CONFLICT_NONE) {
                     return new ConflictOutcome(true, false, false, SystemClock.uptimeMillis() - t0, "", "");
                 }
                 if (st == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM) {
+                    leftConfirmStreak++;
+                    if (leftConfirmStreak < 2) continue; // 连续 2 次确认（~900ms）防应用内切页瞬间误回收
                     long waited = SystemClock.uptimeMillis() - t0;
                     try { SuExec.run("/system/bin/am display move-stack " + curLoc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+                    s.seenOnVirtual = true;
                     s.conflictRecovered = true;
                     s.wantFreshFrame = true;
                     try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
@@ -683,11 +758,13 @@ final class VsScreen {
                                 "{\"slot\":" + s.slot + ",\"pkg\":\"" + esc(pkg) + "\"}", "", "", true, 0, waited, note);
                     } catch (Throwable ignore) { }
                     return new ConflictOutcome(true, true, false, waited, note, "");
+                } else {
+                    leftConfirmStreak = 0;
                 }
             }
             long waited = SystemClock.uptimeMillis() - t0;
             String errMsg = "检测到您正在真屏持续使用 " + pkg + "，已礼让等待 " + (waited / 1000)
-                    + "s 并安全中断本次后台操作以免打断您；待您按主页键离开后再重试即可自动继续";
+                    + "s 并安全中断本次后台操作以免打断您；请勿重复调用 vs_open 抢占，待用户按主页键离开后再继续";
             String errJson = "{\"ok\":false,\"conflict\":true,\"conflict_state\":\"user_active_on_real\""
                     + ",\"slot\":" + s.slot + ",\"package\":\"" + esc(pkg) + "\",\"waitedMs\":" + waited
                     + ",\"error\":\"" + esc(errMsg) + "\"}";
@@ -704,20 +781,19 @@ final class VsScreen {
 
     static void ensureOnVirtual() { ensureOnVirtual(0); }
 
-    /** 目标 App 的 task 跑到主屏(0)时搬回它原本归属的虚拟屏；绝不强抢用户已在真屏主动打开使用的前台应用。 */
+    /** 仅在目标应用处于 display 0 不可见后台且从未在虚拟屏出现时迁回；严禁任何时候强抢用户在真屏可见/使用的前台应用！ */
     static void ensureOnVirtual(int slot) {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0 || s.pulled || s.realTakeover || s.lastPkg == null || s.lastPkg.isEmpty()) return;
         try {
-            long sinceLaunch = SystemClock.uptimeMillis() - s.launchedAt;
-            String top0 = topResumedPkgOnDisplay0();
-            if (RealScreenPolicy.shouldSuppressAutoYank(sinceLaunch, s.lastPkg, top0)) {
-                return; // 用户正在物理真屏主动使用该应用，礼让不强抢！
-            }
             String[] loc = findTaskDisplay(s.lastPkg);
-            if (loc != null && "0".equals(loc[1])) {
-                SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 4000L);
+            if (loc == null || !"0".equals(loc[1])) return;
+            boolean vis = "1".equals(loc[2]);
+            String top0 = topResumedPkgOnDisplay0();
+            if (RealScreenPolicy.shouldSuppressAutoYank(s.seenOnVirtual, vis, s.lastPkg, top0)) {
+                return;
             }
+            SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 4000L);
         } catch (Throwable ignore) { }
     }
 
@@ -887,19 +963,23 @@ final class VsScreen {
         return RealScreenPolicy.shouldMigrateToVirtual(isPulled, isRealTakeover, targetPkg, topDisplay0Pkg, elapsedSinceAttachMs);
     }
 
-    /** 解析 displayId=0 当前最顶层的 resumed 包名（包含桌面/Amoo，用于检测用户离开目标应用）。 */
+    /** 解析 displayId=0 当前最顶层的可见 resumed 包名（优先 visible=true，避免误把后台不可见任务当成前台）。 */
     static String topResumedPkgOnDisplay0() {
         try {
             SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
             if (sr.timedOut || sr.output == null) return null;
             String disp = null;
+            String firstAny = null;
             for (String line : sr.output.split("\n")) {
                 if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
                 if ("0".equals(disp) && line.contains("topActivity=")) {
                     String pkg = extractTopPkg(line);
-                    if (pkg != null && !pkg.isEmpty()) return pkg;
+                    if (pkg == null || pkg.isEmpty()) continue;
+                    if (line.contains("visible=true")) return pkg;
+                    if (firstAny == null) firstAny = pkg;
                 }
             }
+            return firstAny;
         } catch (Throwable ignore) { }
         return null;
     }
@@ -1239,7 +1319,6 @@ final class VsScreen {
             if (sr.timedOut || sr.code != 0) {
                 return "{\"ok\":false,\"error\":\"注入失败: " + (sr.timedOut ? "timeout" : ("exit=" + sr.code + " " + esc(sr.output.trim()))) + "\"}";
             }
-            ensureOnVirtual(s.slot);
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"displayId\":" + targetDisp
                     + (migratedNow ? ",\"migratedToVirtual\":true" : "")
                     + (co.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + co.waitedMs

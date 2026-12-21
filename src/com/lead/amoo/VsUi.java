@@ -69,12 +69,6 @@ final class VsUi {
     }
 
     static String dump(int displayId) {
-        if (displayId > 0) {
-            VsScreen.Slot s = VsScreen.getSlotByDisplayId(displayId);
-            if (s != null) {
-                try { VsScreen.ensureOnVirtual(s.slot); } catch (Throwable ignore) { }
-            }
-        }
         String r = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
         if (r != null && r.contains("ui server not reachable")) {
             ensureWatcherRunning();

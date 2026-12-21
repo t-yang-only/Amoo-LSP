@@ -215,7 +215,7 @@ final class OfficialAutoBridge {
                 + "invokeParamsJson='{\"command\":[\"python3\",\"" + CHROOT_TOOL_PY + "\",\"<工具名>\",\"<JSON参数>\"],\"timeoutMs\":85000}') 执行：\n"
                 + "- 视觉 + 控件同步双方案（vs_see 会【同步并行】执行无障碍控件树与视觉模型看图识别，返回 screen.nodes + vision（含页面摘要、全部可见金额/文字、带 0.1~0.9 坐标标尺的 elements）+ dual_elements 融合元素；"
                 + "且在微信/WebView/自绘页面等控件树为空或稀疏时，vs_open/vs_tap/vs_nodes 也会自动同步触发视觉识别补齐！绝对不要因 screen.nodes 少就声称画面空白，直接调 vs_see {\"question\":\"...\"} 看图并用返回坐标 vs_tap）：\n"
-                + "  vs_open {\"app\":\"淘宝\"}（后台虚拟屏打开）| vs_attach_real {\"app\":\"...\"}（真屏接管填表，切后台自动转虚屏）| "
+                + "  vs_open {\"app\":\"淘宝\"}（后台虚拟屏打开；若返回 conflict=true 表示用户正在真屏使用该应用，严禁重复调 vs_open 抢占，应礼貌告知用户待其返回主页后再继续）| vs_attach_real {\"app\":\"...\"}（真屏接管填表，切后台自动转虚屏）| "
                 + "vs_see {\"question\":\"查看页面内容与目标按钮坐标\"}（视觉+控件同步双识别）| vs_nodes {} | "
                 + "vs_tap {\"text\":\"我的淘宝\",\"fx\":0.88,\"fy\":0.96} | "
                 + "vs_swipe {\"fx1\":0.5,\"fy1\":0.78,\"fx2\":0.5,\"fy2\":0.25} | vs_type {\"text\":\"...\",\"clear\":false} | "

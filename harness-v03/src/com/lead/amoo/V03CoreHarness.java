@@ -531,11 +531,14 @@ public final class V03CoreHarness {
         check("conflict_none_on_virtual", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 46, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_NONE, "");
         check("conflict_none_in_real_takeover", RealScreenPolicy.evaluateVirtualConflict(true, true, "com.tencent.mm", 0, "com.tencent.mm") == RealScreenPolicy.CONFLICT_NONE, "");
         check("conflict_user_active_yield", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.tencent.mm") == RealScreenPolicy.CONFLICT_USER_ACTIVE, "");
-        check("conflict_user_home_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
-        check("conflict_user_other_app_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, "com.eg.android.AlipayGphone") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
-        check("conflict_suppress_yank_after_launch", !RealScreenPolicy.shouldSuppressAutoYank(1000L, "com.tencent.mm", "com.tencent.mm")
-                && RealScreenPolicy.shouldSuppressAutoYank(5000L, "com.tencent.mm", "com.tencent.mm")
-                && !RealScreenPolicy.shouldSuppressAutoYank(5000L, "com.tencent.mm", "com.stepos.ailauncher"), "");
+        check("conflict_visible_on_disp0_always_yields", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, true, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_USER_ACTIVE, "");
+        check("conflict_user_home_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, false, "com.stepos.ailauncher") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
+        check("conflict_user_other_app_reclaim", RealScreenPolicy.evaluateVirtualConflict(false, false, "com.tencent.mm", 0, false, "com.eg.android.AlipayGphone") == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM, "");
+        check("conflict_never_yank_visible_or_seen", RealScreenPolicy.shouldSuppressAutoYank(false, true, "com.tencent.mm", "com.android.launcher3")
+                && RealScreenPolicy.shouldSuppressAutoYank(true, false, "com.tencent.mm", "com.android.launcher3")
+                && RealScreenPolicy.shouldSuppressAutoYank(false, false, "com.tencent.mm", "com.tencent.mm")
+                && RealScreenPolicy.shouldSuppressAutoYank(1000L, "com.tencent.mm", "com.tencent.mm")
+                && !RealScreenPolicy.shouldSuppressAutoYank(false, false, "com.tencent.mm", "com.stepos.ailauncher"), "");
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
