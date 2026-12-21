@@ -10,6 +10,8 @@
 [![Offline Suite](https://img.shields.io/badge/verify-21%2F21%20passing-7EE2A8?style=flat-square&logo=checkmarx&logoColor=111113)](#offline-verification-suite)
 [![License: MIT](https://img.shields.io/badge/license-MIT-B6B6C2?style=flat-square)](LICENSE)
 
+<p><b>English</b> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a></p>
+
 <p>
   <b>Zero-dependency LSPosed enhancement suite</b> for StepOS <b>Amoo</b> (<code>com.stepos.ailauncher</code>) on rooted Android 16 / StepX Neo devices.<br/>
   Dynamic model routing · 5-level thinking controls · AI approval guard · Dual-channel Vision+A11y · Decoupled virtual displays
