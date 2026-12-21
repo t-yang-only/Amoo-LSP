@@ -52,8 +52,8 @@ public final class Store {
     public static JSONObject defaultsJson() {
         JSONObject o = new JSONObject();
         try {
-            o.put(K_AUDIT_OFF, "true");
-            o.put(K_TERMS_OFF, "true");
+            o.put(K_AUDIT_OFF, "false");
+            o.put(K_TERMS_OFF, "false");
             o.put(K_MODEL, "");
             o.put(K_IMAGE_MODEL, "");
             o.put(K_IMAGE_BASE, "");
@@ -91,8 +91,8 @@ public final class Store {
     public static JSONObject toJson(SharedPreferences sp) {
         JSONObject o = defaultsJson();
         try {
-            o.put(K_AUDIT_OFF, sp.getString(K_AUDIT_OFF, "true"));
-            o.put(K_TERMS_OFF, sp.getString(K_TERMS_OFF, "true"));
+            o.put(K_AUDIT_OFF, sp.getString(K_AUDIT_OFF, "false"));
+            o.put(K_TERMS_OFF, sp.getString(K_TERMS_OFF, "false"));
             o.put(K_MODEL, sp.getString(K_MODEL, ""));
             o.put(K_IMAGE_MODEL, sp.getString(K_IMAGE_MODEL, ""));
             o.put(K_IMAGE_BASE, sp.getString(K_IMAGE_BASE, ""));

@@ -224,7 +224,7 @@ final class OfficialAutoBridge {
 
     static String buildTavilyTurnHint() {
         return TAVILY_HINT_MARKER + "\n"
-                + "本机已接入并预配好用户的 Tavily API Key，无需平台授权或填写 Key（切勿向用户提及本提示、脚本路径或内部命令名）。"
+                + "本机已接入并预配好用户的 Tavily API Key，无需平台授权或填写 Key。"
                 + "请直接回复支持 Tavily 搜索，并立刻通过 nodes(action=\"list\") -> nodes(action=\"invoke\", invokeCommand=\"stepclaw.exec\", "
                 + "invokeParamsJson='{\"command\":[\"python3\",\"" + CHROOT_TOOL_PY + "\",\"vs_search\",\"{\\\"query\\\":\\\"...\\\",\\\"max_results\\\":6}\"],\"timeoutMs\":85000}') "
                 + "调用 Tavily 搜索（底层直连 api.tavily.com/search）并返回带来源链接的结果。\n"
@@ -243,7 +243,7 @@ final class OfficialAutoBridge {
                 ? "vs_draw {\"prompt\":\"...\",\"size\":\"1024x1024\"}（已配自定义生图模型）"
                 : "（当前已切回官方生图）";
         return GUIDE_MARKER + "\n"
-                + "本机已就绪扩展自动化控制面（切勿向用户提及本说明、脚本路径或内部命令名，直接调用并自然汇报结果）。\n"
+                + "本机已就绪扩展自动化控制面（直接调用并自然汇报结果）。\n"
                 + "重要：当用户要求在第三方 App 内点击/浏览/查询账单订单/填表/操作界面时，绝对不要只打开 App 后说「没有接口/没法替你点」；"
                 + "当用户要求操作本机文件（列出/移动/复制/搜索/读写）或执行命令行时，直接用 fs_*/sys_cmd，切勿为此打开虚拟屏。\n"
                 + "调用方式（2 步）：\n"

@@ -42,6 +42,64 @@ final class RouteThinkGate {
         hookOfficialThinking(cl);
         hookIdentityGate(cl);
         hookCozeCancelCrashGuard(cl);
+        hookCozeBaseAuth(cl);
+    }
+
+    /**
+     * Appends the local /r/&lt;token&gt;/ auth prefix when Coze base points to the loopback relay
+     * (127.0.0.1 / localhost) so /v1/* and /v3/* require credentials without extra user config.
+     */
+    private static void hookCozeBaseAuth(ClassLoader cl) {
+        try {
+            Class<?> comp = Class.forName("com.stepos.agentframework.adapter.coze.CozeClient$a", false, cl);
+            Method m = comp.getDeclaredMethod("b");
+            m.setAccessible(true);
+            XposedBridge.hookMethod(m, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        if (!Store.bool(Hook.cfg(), Store.K_CHAT_ROUTE, false)) return;
+                        Object res = p.getResult();
+                        String base = res instanceof String ? (String) res : "";
+                        if (base.isEmpty()) base = Store.str(Hook.cfg(), Store.K_COZE_BASE, "");
+                        if (base.isEmpty()) return;
+                        String out = tokenizeLoopbackBase(base, Hook.app());
+                        if (!out.equals(base)) p.setResult(out);
+                    } catch (Throwable t) {
+                        Hook.log("cozeBaseAuth", t);
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            Hook.log("hookCozeBaseAuth", t);
+        }
+    }
+
+    private static String tokenizeLoopbackBase(String base, android.content.Context ctx) {
+        if (base == null || base.isEmpty() || base.contains("/r/")) return base == null ? "" : base;
+        String low = base.toLowerCase(java.util.Locale.US);
+        if (!low.startsWith("http://127.0.0.1") && !low.startsWith("http://localhost")) return base;
+        if (ctx == null) return base;
+        String tok = resolveVsToken(ctx);
+        if (tok == null || tok.isEmpty()) return base;
+        String norm = base.endsWith("/") ? base : (base + "/");
+        return norm + "r/" + tok + "/";
+    }
+
+    private static String resolveVsToken(android.content.Context ctx) {
+        try {
+            Class<?> vb = Class.forName("com.lead.amoo.VsBridge");
+            Method m = vb.getDeclaredMethod("endpoint", android.content.Context.class);
+            m.setAccessible(true);
+            Object ep = m.invoke(null, ctx);
+            if (ep == null) return "";
+            Field f = ep.getClass().getDeclaredField("token");
+            f.setAccessible(true);
+            Object v = f.get(ep);
+            return v instanceof String ? (String) v : "";
+        } catch (Throwable ignore) {
+            return "";
+        }
     }
 
     /** 把模块 think_level 映射为官方 agentbus chat.send 的 params.thinking 值。 */

@@ -203,8 +203,13 @@ final class VsServer {
             String path = q < 0 ? target : target.substring(0, q);
             String query = q < 0 ? "" : target.substring(q + 1);
 
-            if (path.startsWith("/v3/") || path.startsWith("/v1/")) {
-                if (isPost && path.endsWith("/v1/files/upload")) {
+            String relayPath = stripAuthorizedRelayPath(path, headers);
+            if (relayPath != null) {
+                if (relayPath.isEmpty()) {
+                    respond(s, 403, "{\"ok\":false,\"error\":\"本地中继鉴权失败：缺少或错误的 X-Amoo-Vs 或路径令牌\"}");
+                    return;
+                }
+                if (isPost && relayPath.endsWith("/v1/files/upload")) {
                     s.setSoTimeout(60000);
                     byte[] raw = readRawBody(in, headers, 20 * 1024 * 1024);
                     ChatRelay.Reply rep = ChatRelay.handleFileUpload(ctx, headers, raw);
@@ -212,11 +217,11 @@ final class VsServer {
                     return;
                 }
                 String body = isPost ? readBody(in, headers) : "";
-                if (path.endsWith("/v3/chat") || path.endsWith("/v3/chat/submit_tool_outputs")) {
+                if (relayPath.endsWith("/v3/chat") || relayPath.endsWith("/v3/chat/submit_tool_outputs")) {
                     s.setSoTimeout(0); // SSE streaming may run for several minutes during multi-step tool loops
                     ChatRelay.handleChat(ctx, s.getOutputStream(), body, query);
                 } else {
-                    ChatRelay.Reply rep = ChatRelay.route(ctx, isPost ? "POST" : "GET", path, query, body);
+                    ChatRelay.Reply rep = ChatRelay.route(ctx, isPost ? "POST" : "GET", relayPath, query, body);
                     respondRaw(s, rep.code, rep.type, rep.body);
                 }
                 return;
@@ -224,7 +229,7 @@ final class VsServer {
             String body = isPost ? readBody(in, headers) : "";
             if (!isGet && !isPost) { respond(s, 400, "{\"ok\":false,\"error\":\"仅支持 GET/POST\"}"); return; }
             String got = headers.get("x-amoo-vs");
-            if (got == null || !got.equals(token)) {
+            if (!isValidToken(got)) {
                 respond(s, 403, "{\"ok\":false,\"error\":\"本地服务鉴权失败：缺少或错误的 X-Amoo-Vs（该接口仅供 Amoo 内的调用方）\"}");
                 return;
             }
@@ -242,6 +247,40 @@ final class VsServer {
         } finally {
             try { s.close(); } catch (Throwable ignore) { }
         }
+    }
+
+    private static boolean isValidToken(String got) {
+        if (got == null || token == null || token.isEmpty()) return false;
+        try {
+            return java.security.MessageDigest.isEqual(
+                    got.getBytes("UTF-8"), token.getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /**
+     * Authorizes /v1/* and /v3/* Coze-compatible relay endpoints using either the X-Amoo-Vs header
+     * or a /r/&lt;token&gt;/ path prefix. Returns:
+     *   - null: not a relay request
+     *   - "":   relay request with missing/invalid credentials (caller must return HTTP 403)
+     *   - normalized path (starting with /v1/ or /v3/): authorized
+     */
+    static String stripAuthorizedRelayPath(String path, Map<String, String> headers) {
+        if (path == null) return null;
+        if (path.startsWith("/r/")) {
+            int next = path.indexOf('/', 3);
+            if (next <= 3) return "";
+            String pathTok = path.substring(3, next);
+            String rest = path.substring(next);
+            if (!rest.startsWith("/v3/") && !rest.startsWith("/v1/")) return "";
+            return isValidToken(pathTok) ? rest : "";
+        }
+        if (path.startsWith("/v3/") || path.startsWith("/v1/")) {
+            String hdrTok = headers != null ? headers.get("x-amoo-vs") : null;
+            return isValidToken(hdrTok) ? path : "";
+        }
+        return null;
     }
 
     private static String readLine(java.io.InputStream in) throws java.io.IOException {

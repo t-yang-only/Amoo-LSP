@@ -158,7 +158,7 @@ public class Hook implements IXposedHookLoadPackage {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 try {
-                    if (Store.bool(cfg(), Store.K_AUDIT_OFF, true)) {
+                    if (Store.bool(cfg(), Store.K_AUDIT_OFF, false)) {
                         param.setResult(Boolean.FALSE);
                         event("audit.i." + ((java.lang.reflect.Member) param.method).getName() + " -> false");
                     }
@@ -174,7 +174,7 @@ public class Hook implements IXposedHookLoadPackage {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) {
                 try {
-                    if (Store.bool(cfg(), Store.K_TERMS_OFF, true)
+                    if (Store.bool(cfg(), Store.K_TERMS_OFF, false)
                             && param.args != null && param.args.length > 1
                             && param.args[1] instanceof String) {
                         param.setResult(param.args[1]);
@@ -202,7 +202,7 @@ public class Hook implements IXposedHookLoadPackage {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
-                            if (Store.bool(cfg(), Store.K_AUDIT_OFF, true)) {
+                            if (Store.bool(cfg(), Store.K_AUDIT_OFF, false)) {
                                 param.setResult(pass);
                                 event("ContentAuditClient." + ((java.lang.reflect.Member) param.method).getName() + " -> PASS");
                             }

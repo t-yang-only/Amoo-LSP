@@ -598,9 +598,9 @@ public class SettingsActivity extends Activity {
     private void buildAuditCard(LinearLayout root, JSONObject cfg) {
         LinearLayout card = card();
         addSectionHeader(card, "审查与请求控制", null);
-        addSwitchRow(card, "关闭云审查", "跳过云端内容审核拦截，默认全部放行", Store.K_AUDIT_OFF, true, null);
+        addSwitchRow(card, "关闭云审查", "跳过云端内容审核拦截（默认关闭）", Store.K_AUDIT_OFF, false, null);
         addDivider(card, 2);
-        addSwitchRow(card, "关闭敏感词改写", "保留原始提问，不触发内置敏感词表替换", Store.K_TERMS_OFF, true, null);
+        addSwitchRow(card, "关闭敏感词改写", "保留原始提问，不触发内置敏感词表替换（默认关闭）", Store.K_TERMS_OFF, false, null);
         addDivider(card, 2);
         addSwitchRow(card, "注入 thinkingLevel", "在请求元数据中附带当前推理档位（实验项）", Store.K_INJECT_LEVEL, false, null);
         root.addView(card);

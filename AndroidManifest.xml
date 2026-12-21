@@ -20,7 +20,7 @@
 
     <application android:label="Amoo LSP" android:icon="@mipmap/ic_launcher" android:hasCode="true" android:usesCleartextTraffic="true">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="Amoo LSP: 跳过云审查与敏感词改写; 输入框内切换模型/思考强度; 多虚屏与熄屏任务" />
+        <meta-data android:name="xposeddescription" android:value="Amoo LSP: 动态模型调度、推理强度调节、权限控制、审计统计与多虚屏增强" />
         <meta-data android:name="xposedminversion" android:value="93" />
 
         <activity android:name="com.lead.amoo.SettingsActivity"
