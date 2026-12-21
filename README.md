@@ -26,8 +26,8 @@
 
 </div>
 
-> [!NOTE]
-> **Disclaimer**: For educational, research, and personal device customization purposes only on devices you own and authorize. Do not use on unauthorized devices or in violation of applicable laws or terms of service.
+> [!WARNING]
+> **Disclaimer**: Amoo-LSP is provided strictly for **educational, research, and personal device customization** on devices you own and authorize. Do not use it on unauthorized devices, for automated abuse, or in violation of applicable laws or app terms of service. All API requests sent to third-party endpoints (chat, AI reviewer, vision inspection, image generation, search) are billed and governed by your own provider. Use real-screen takeover, command execution, and payment-adjacent automation at your own risk — review actions and keep payment/password gates enabled.
 
 ---
 
@@ -51,7 +51,7 @@
   <tr>
     <td width="33%" valign="top">
       <h4>👁️ Dual-Channel Vision + A11y</h4>
-      Runs bundled on-demand <code>VsUiDaemon</code> (zero separate APK needed) and gridded <code>0.1–0.9</code> screenshot analysis in parallel, fusing both channels for reliable clicking & UTF-8 input.
+      Runs bundled on-demand <code>VsUiDaemon</code> (zero separate APK needed) and gridded <code>0.1–0.9</code> screenshot analysis via <b>your own configured OpenAI-compatible vision API</b> in parallel, fusing both channels for reliable clicking & UTF-8 input.
     </td>
     <td width="33%" valign="top">
       <h4>🖥️ Up to 4 Virtual Displays</h4>
@@ -100,7 +100,7 @@ flowchart LR
     subgraph CP["On-Device Control Plane (127.0.0.1:9100)"]
         Srv["VsServer (X-Amoo-Vs Token)<br/>Zero-Polling VsService"]
         FS["FsTools &amp; Unprivileged sys_cmd<br/>(/storage/emulated/0 sandbox)"]
-        Dual["Dual-Channel Screen Engine<br/>(VsUiDaemon + VisionEye)"]
+        Dual["Dual-Channel Screen Engine<br/>(VsUiDaemon + VisionEye*)"]
         VD["Up to 4 Virtual Displays<br/>(Real-Screen Migration &amp; Yield)"]
         KB["KbStore (/LLM/) · vs_draw · vs_search"]
     end
@@ -110,6 +110,7 @@ flowchart LR
     Auto -->|"stepclaw.exec / MCP"| Srv
     Relay --> Srv
     Relay -->|"OpenAI-compatible SSE"| Upstream["Custom LLM API"]
+    Dual -.->|"Gridded JPEG (your API)"| Upstream
     Srv --> Perm
     Perm --> Audit
     Perm --> FS
@@ -118,6 +119,8 @@ flowchart LR
     Perm --> KB
     Srv -.-> Ask
 ```
+
+<sub><i>* <code>VisionEye</code> calls <b>your own configured third-party OpenAI-compatible API</b> (<code>base_url</code> / <code>api_key</code>), not the official <code>auto</code> multimodal channel. Token usage is tracked under <code>purpose=vision_eye</code>; if no custom API is configured, it gracefully falls back to the accessibility tree (<code>a11y</code>).</i></sub>
 
 ---
 
@@ -213,6 +216,33 @@ Built-in 4-tab Obsidian Glass dashboard (`AuditActivity`) tracks every turn, too
 
 ---
 
+## 🎯 Scope & Compatibility
+
+| Item | Supported | Not Supported / Out of Scope |
+| :--- | :--- | :--- |
+| **Target App** | StepOS **Amoo** (`com.stepos.ailauncher`) | Unrelated AI assistants or non-StepOS launchers |
+| **OS &amp; Root** | Rooted **Android 11–16** (API 30–36), tested on **StepX Neo / Android 16** with LSPosed (API 93+) | Non-rooted devices, unpatched stock ROMs without LSPosed |
+| **Model &amp; Vision API** | Official `auto` + any **OpenAI-compatible** `/v1/chat/completions` &amp; `/v1/models` endpoint (bring your own key) | Proprietary non-OpenAI wire protocols without a proxy/shim |
+| **Privileges** | Local file ops strictly sandboxed to `/storage/emulated/0`; `sys_cmd` runs unprivileged (`untrusted_app`) | Root escalation (`su`, `ksud`, `magisk`, `sudo`), `/system` writes, bypassing payment/password gates |
+| **Deployment** | Personal, authorized devices with local loopback control plane (`127.0.0.1:9100`) | Multi-user public hosting or remote unauthenticated control |
+
+---
+
+## 🧪 Tested Feature Cases
+
+| Scenario | What Was Verified | Key Mechanism |
+| :--- | :--- | :--- |
+| **Official `auto` + AI Reviewer (`AI 只审批`)** | Official `auto` executes device tools (`fs_*`, `sys_cmd`, `vs_*`) via `stepclaw.exec` while a separate custom AI audits full commands/scripts and logs verdicts (`ALLOW` / `DENY` / `ASK_USER`). | `OfficialAutoBridge`, `AiReviewer`, `AuditStore` |
+| **Sparse-Tree Apps (WeChat / WebView)** | Parallel `VsUi.dump` + `VisionEye` (gridded `0.1–0.9` screenshot sent to your custom vision API) fuses `src: "both" \| "a11y" \| "vision"` elements for reliable tap &amp; UTF-8 input. | `VisionEye`, `VsUiDaemon`, `VsCmd` |
+| **Same-App Conflict Yield &amp; Auto-Recovery** | Opening the same app on physical display 0 while a VD slot runs yields politely with a floating badge, then automatically reclaims it back to the virtual display once you press Home (`conflictRecovered=true`). | `VsScreen.resolveVirtualConflict`, `FloatWin` |
+| **Real-Screen Form Takeover &amp; Migration** | Fills forms directly on `displayId=0` using atomic `ACTION_SET_TEXT`, and migrates the task to a standby virtual display seamlessly if the user leaves the app (`migratedToVirtual=true`). | `vs_attach_real`, `RealScreenPolicy` |
+| **Payment &amp; Password Wait Gate** | Intercepts final payment buttons when authorization is incomplete and pauses on password/PIN/OTP fields with a pulsing `!` attention badge until user taps `已完成，继续`. | `vs_wait_user`, `UserWaitGate`, `FloatWin` |
+| **Zero-VD Local File &amp; Unprivileged Shell** | Lists, reads, writes, searches, and moves files under `/storage/emulated/0` without spawning any virtual display or `su`; privilege-escalation commands are hard-blocked. | `FsTools`, `SuExec#runUnprivileged` |
+| **Audit &amp; Token Observability** | Captures real API `usage` (prompt / completion / reasoning / cached), route counts, top command binaries, and 30-day secret-redacted JSONL trace logs with one-tap export. | `AuditStore`, `AuditActivity` |
+| **Zero-Polling Idle Lifecycle &amp; Flexible Close** | Auto-starts on boot/Amoo launch, releases `VsUiDaemon` after idle, parks with 0 polling wakeups/day, and supports both `仅关虚屏` and `关闭并杀进程` per task. | `VsService`, `BootReceiver`, `FreezeHook` |
+
+---
+
 ## 📁 Repository Structure
 
 ```text
@@ -304,11 +334,13 @@ adb shell am start -n com.lead.amoo/com.lead.amoo.SettingsActivity
 
 ---
 
-## 🔒 Security Notes
+## 🔒 Security & Disclaimer
 
-- Never commit API keys, tokens, lockscreen PINs, or `.keystore` files.
-- `VsServer` binds strictly to `127.0.0.1` (`9100–9109`), and all `/vs/*` control-plane endpoints require the per-device `X-Amoo-Vs` header token.
-- `ConfigProvider` (`com.lead.amoo.config`) is exported so the hooked target process can query settings across process boundaries; only install on personal trusted devices.
+- **No warranty**: This software is provided *"as is"*, without warranty of any kind, express or implied (see [MIT License](LICENSE)).
+- **User responsibility**: You are solely responsible for complying with local laws, app terms of service, and third-party API policies, as well as any charges or actions triggered by your configured models.
+- **No secrets in repo**: Never commit API keys, tokens, lockscreen PINs, or `.keystore` files.
+- **Local-only control plane**: `VsServer` binds strictly to `127.0.0.1` (`9100–9109`), and all `/vs/*` endpoints require the per-device `X-Amoo-Vs` header token.
+- **Cross-process config provider**: `ConfigProvider` (`com.lead.amoo.config`) is exported so the hooked target process can query settings across process boundaries; only install on personal trusted devices.
 
 ---
 
