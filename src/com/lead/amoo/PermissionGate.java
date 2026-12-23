@@ -83,7 +83,7 @@ final class PermissionGate {
         if (name == null) return RISK_EXEC;
         if ("fs_list".equals(name) || "fs_read".equals(name) || "fs_search".equals(name)
                 || "kb_list".equals(name) || "kb_read".equals(name) || "kb_search".equals(name)
-                || "vs_list".equals(name) || "vs_nodes".equals(name) || "vs_see".equals(name)
+                || "vs_list".equals(name) || "vs_apps".equals(name) || "vs_nodes".equals(name) || "vs_see".equals(name)
                 || "vs_search".equals(name) || "vs_draw".equals(name)
                 || "vs_close".equals(name) || "vs_switch".equals(name)
                 || "vs_wait_user".equals(name) || "ask_user".equals(name)) {
@@ -94,7 +94,8 @@ final class PermissionGate {
             return RISK_EDIT;
         }
         if ("vs_open".equals(name) || "vs_attach_real".equals(name) || "vs_tap".equals(name) || "vs_type".equals(name)
-                || "vs_key".equals(name) || "vs_swipe".equals(name)) {
+                || "vs_key".equals(name) || "vs_swipe".equals(name) || "vs_pull_to_real".equals(name)
+                || "shop_search".equals(name) || "shop_compare".equals(name)) {
             return RISK_UI;
         }
         return RISK_EXEC; // fs_delete, sys_cmd, vs_cmd, unknown
@@ -111,15 +112,45 @@ final class PermissionGate {
      * 纯静态策略引擎（零 Android UI 依赖，供离线 JVM 单测与真机实时门禁共用）。
      */
     static PolicyResult evaluatePolicy(String rawMode, String toolName, String argsJson, boolean hasSessionGrant) {
+        return evaluatePolicy(rawMode, toolName, argsJson, hasSessionGrant, true);
+    }
+
+    static PolicyResult evaluatePolicy(String rawMode, String toolName, String argsJson, boolean hasSessionGrant, boolean rootMode) {
         String mode = normalizeMode(rawMode);
         String risk = classifyTool(toolName);
         JSONObject a = parseArgsQuiet(argsJson);
 
         // 0. 绝对安全硬底线（任何模式包括完全访问均不可突破）
         if ("sys_cmd".equals(toolName)) {
-            String audit = FsTools.auditSysCmdRisk(a.optString("cmd", ""));
+            String audit = FsTools.auditSysCmdRisk(a.optString("cmd", ""), rootMode);
             if (audit.startsWith("BLOCKED:")) {
                 return new PolicyResult(ACT_DENY, risk, audit.substring(8));
+            }
+        }
+        if ("net_capture".equals(toolName)) {
+            String act = NetCapture.normalizeAction(a.optString("action", "capture"));
+            boolean inspectFull = optBool(a, "full_payload", false);
+            if ("status".equals(act)) {
+                return new PolicyResult(ACT_ALLOW, RISK_READ, "抓包状态查询免审");
+            }
+            // inspect/connections read shared capture files / all sockets: must go through permission policy (not free allow)
+            if ("connections".equals(act) || "inspect".equals(act)) {
+                if (MODE_ASK.equals(mode) || MODE_ACCEPT_EDITS.equals(mode)) {
+                    return new PolicyResult(ACT_PROMPT, RISK_EXEC, "网络连接/抓包内容读取需要确认");
+                }
+                if (MODE_AUTO_REVIEW.equals(mode) && !hasSessionGrant) {
+                    return new PolicyResult(ACT_PROMPT, RISK_EXEC, "替我批准审核拦截：网络连接/抓包内容读取涉及隐私，请确认");
+                }
+                return new PolicyResult(ACT_ALLOW, RISK_EXEC, "已获授权读取网络连接/抓包内容");
+            }
+            if (NetCapture.validateIface(a.optString("iface", "any")) == null) {
+                return new PolicyResult(ACT_DENY, risk, "非法网卡名 iface");
+            }
+            if (NetCapture.sanitizeBpfFilter(a.optString("filter", "")) == null) {
+                return new PolicyResult(ACT_DENY, risk, "非法 BPF 过滤表达式");
+            }
+            if (inspectFull && MODE_AUTO_REVIEW.equals(mode) && !hasSessionGrant) {
+                return new PolicyResult(ACT_PROMPT, risk, "替我批准审核拦截：full_payload=true 会提取明文请求头，需人工确认");
             }
         }
         if ("fs_delete".equals(toolName)) {
@@ -157,13 +188,19 @@ final class PermissionGate {
                 return new PolicyResult(ACT_ALLOW, risk, "替我批准：常规编辑/界面操作审核通过");
             }
             if ("sys_cmd".equals(toolName)) {
-                String audit = FsTools.auditSysCmdRisk(a.optString("cmd", ""));
+                String audit = FsTools.auditSysCmdRisk(a.optString("cmd", ""), rootMode);
                 if ("SAFE_READONLY".equals(audit)) {
-                    return new PolicyResult(ACT_ALLOW, risk, "替我批准：只读非 Root 命令审核通过");
+                    return new PolicyResult(ACT_ALLOW, risk, "替我批准：只读诊断命令审核通过");
                 }
                 if (hasSessionGrant) return new PolicyResult(ACT_ALLOW, risk, "本类已获临时授权");
                 String why = audit.startsWith("NEEDS_APPROVAL:") ? audit.substring(15) : "涉及变更类命令";
                 return new PolicyResult(ACT_PROMPT, risk, "替我批准审核拦截：" + why);
+            }
+            if ("net_capture".equals(toolName)) {
+                if (optBool(a, "full_payload", false)) {
+                    return new PolicyResult(ACT_PROMPT, risk, "替我批准审核拦截：full_payload=true 明文抓包需确认");
+                }
+                return new PolicyResult(ACT_ALLOW, risk, "替我批准：可控本地被动抓包审核通过（输出落盘至 /LLM/captures）");
             }
             if ("vs_cmd".equals(toolName)) {
                 String cmd = a.optString("cmd", "").trim();
@@ -229,9 +266,10 @@ final class PermissionGate {
         if (ctx == null) return null;
         JSONObject cfg = CfgClient.get(ctx);
         String mode = normalizeMode(Store.str(cfg, Store.K_PERM_MODE, MODE_AUTO_REVIEW));
+        boolean rootMode = Store.isRootCmd(cfg);
         String risk = classifyTool(toolName);
         boolean granted = hasValidGrant(mode, risk);
-        PolicyResult pr = evaluatePolicy(mode, toolName, argsJson, granted);
+        PolicyResult pr = evaluatePolicy(mode, toolName, argsJson, granted, rootMode);
         String effRoute = (route == null || route.trim().isEmpty()) ? "custom_relay" : route.trim();
 
         // 0. 绝对安全硬底线拦截（永不可绕过）
@@ -323,6 +361,14 @@ final class PermissionGate {
         }
     }
 
+    private static boolean optBool(JSONObject a, String key, boolean def) {
+        if (a == null || !a.has(key) || a.isNull(key)) return def;
+        Object v = a.opt(key);
+        if (v instanceof Boolean) return ((Boolean) v).booleanValue();
+        String s = String.valueOf(v).trim();
+        return "true".equalsIgnoreCase(s) || "1".equals(s);
+    }
+
     static JSONObject parseArgsQuiet(String argsJson) {
         try {
             if (argsJson == null || argsJson.trim().isEmpty()) return new JSONObject();
@@ -338,7 +384,8 @@ final class PermissionGate {
         if ("fs_mkdir".equals(name)) return "新建文件夹";
         if ("fs_write".equals(name)) return "写入文件";
         if ("fs_delete".equals(name)) return "删除文件";
-        if ("sys_cmd".equals(name)) return "执行非Root命令";
+        if ("sys_cmd".equals(name)) return "执行系统命令";
+        if ("net_capture".equals(name)) return "网络抓包与分析";
         if ("vs_cmd".equals(name)) return "执行快捷口令";
         if ("vs_open".equals(name)) return "打开应用";
         if ("vs_attach_real".equals(name)) return "接管真屏操作";

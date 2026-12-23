@@ -42,6 +42,9 @@ public final class Store {
     public static final String K_AI_REVIEW_BASE = "ai_review_base"; // 独立审批 API Base URL（留空=复用第三方 API）
     public static final String K_AI_REVIEW_KEY = "ai_review_key"; // 独立审批 API Key（留空=复用第三方 API）
     public static final String K_CLOSE_KILL_APP = "close_kill_app"; // 关闭虚拟屏时是否同步杀掉应用进程（默认关：保留进程，仅关虚屏与悬浮标）
+    public static final String K_KB_ROOT = "kb_root"; // 自定义知识库根目录（默认 /storage/emulated/0/LLM）
+    public static final String K_KB_AUTO_INJECT = "kb_auto_inject"; // 对话开始自动注入知识库规范/人格/情绪/技能索引
+    public static final String K_ROOT_CMD = "root_cmd"; // 高权限命令行（默认关闭：需在设置中手动开启才走 Root + Termux 工具链）
 
     private Store() { }
 
@@ -84,6 +87,9 @@ public final class Store {
             o.put(K_AI_REVIEW_BASE, "");
             o.put(K_AI_REVIEW_KEY, "");
             o.put(K_CLOSE_KILL_APP, "false");
+            o.put(K_KB_ROOT, "/storage/emulated/0/LLM");
+            o.put(K_KB_AUTO_INJECT, "true");
+            o.put(K_ROOT_CMD, "false");
         } catch (Throwable ignore) { }
         return o;
     }
@@ -129,6 +135,9 @@ public final class Store {
             o.put(K_AI_REVIEW_BASE, sp.getString(K_AI_REVIEW_BASE, ""));
             o.put(K_AI_REVIEW_KEY, sp.getString(K_AI_REVIEW_KEY, ""));
             o.put(K_CLOSE_KILL_APP, sp.getString(K_CLOSE_KILL_APP, "false"));
+            o.put(K_KB_ROOT, sp.getString(K_KB_ROOT, "/storage/emulated/0/LLM"));
+            o.put(K_KB_AUTO_INJECT, sp.getString(K_KB_AUTO_INJECT, "true"));
+            o.put(K_ROOT_CMD, sp.getString(K_ROOT_CMD, "false"));
         } catch (Throwable ignore) { }
         return o;
     }
@@ -137,6 +146,41 @@ public final class Store {
         if (o == null) return def;
         String v = o.optString(k, def ? "true" : "false");
         return "true".equalsIgnoreCase(v) || "1".equals(v);
+    }
+
+    /** 统一判定自定义生图 API 是否就绪（image_key 为空时自动回退主 api_key，与 ChatRelay.draw() 严格一致）。 */
+    /** 高权限命令行开关（默认关闭；未配置时按 false 处理）。 */
+    public static boolean isRootCmd(JSONObject cfg) {
+        return bool(cfg, K_ROOT_CMD, false);
+    }
+
+    public static boolean isCustomImageReady(JSONObject cfg) {
+        if (!bool(cfg, K_USE_CUSTOM_IMAGE, true)) return false;
+        String k = str(cfg, K_IMAGE_KEY, "").trim();
+        if (k.isEmpty()) k = str(cfg, K_API_KEY, "").trim();
+        return !k.isEmpty();
+    }
+
+    /** 统一返回生效的生图模型名（留空默认 gpt-image-2-1k）。 */
+    public static String effectiveImageModel(JSONObject cfg) {
+        String m = str(cfg, K_IMAGE_MODEL, "").trim();
+        return m.isEmpty() ? "gpt-image-2-1k" : m;
+    }
+
+    /** 统一判定自定义 Tavily 联网搜索是否就绪。 */
+    public static boolean isCustomSearchReady(JSONObject cfg) {
+        return bool(cfg, K_USE_CUSTOM_SEARCH, true) && !str(cfg, K_SEARCH_KEY, "").trim().isEmpty();
+    }
+
+    /** 统一返回规范化的知识库根目录。 */
+    public static String effectiveKbRoot(JSONObject cfg) {
+        String r = str(cfg, K_KB_ROOT, "/storage/emulated/0/LLM").trim().replace('\\', '/');
+        if (r.isEmpty()) return "/storage/emulated/0/LLM";
+        while (r.endsWith("/") && r.length() > 1) r = r.substring(0, r.length() - 1);
+        if (r.startsWith("/sdcard/")) r = "/storage/emulated/0/" + r.substring("/sdcard/".length());
+        if (r.equals("/sdcard")) r = "/storage/emulated/0";
+        if (!r.startsWith("/storage/emulated/0") || r.contains("..")) return "/storage/emulated/0/LLM";
+        return r;
     }
 
     public static String str(JSONObject o, String k, String def) {

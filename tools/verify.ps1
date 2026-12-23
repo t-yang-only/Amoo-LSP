@@ -42,7 +42,10 @@ Add-Case 'harness-v03-core'      (Join-Path $root 'harness-v03\run-v03-core.ps1'
 $pass = 0
 $fail = 0
 foreach ($c in $cases) {
-    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $c.Path) + $c.Args
+    $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $c.Path)
+    if ($c.Args -and $c.Args.Count -gt 0) {
+        $argList += @($c.Args | Where-Object { $null -ne $_ -and $_ -ne '' })
+    }
     $r = Invoke-ToolCaptured -name $c.Name -file 'powershell' -argList $argList -markers $c.Markers -TimeoutSec $c.Timeout
     if ($r.Rc -eq 0) { $pass++ } else { $fail++ }
     Write-Output ("[{0,-25}] rc={1} ms={2,-5} {3}" -f $r.Name, $r.Rc, $r.ElapsedMs, $r.Marker)

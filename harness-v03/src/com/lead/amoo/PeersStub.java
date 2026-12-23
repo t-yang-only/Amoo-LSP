@@ -18,6 +18,7 @@ final class Hook {
 final class VsBridge {
     static boolean ensureReady(Context ctx) { return true; }
     static void postAsync(Context ctx, String path, String jsonBody) { }
+    static String get(Context ctx, String path) { return "{\"ok\":false}"; }
 }
 
 final class PermissionDialog {
@@ -48,16 +49,23 @@ final class VsServer {
 }
 
 final class VsScreen {
+    static final int MAX_SLOTS = 4;
     static final class ConflictOutcome {
         final boolean ok = true, recovered = false, blocked = false;
         final long waitedMs = 0L;
         final String note = "", errorJson = "";
     }
     static ConflictOutcome resolveVirtualConflict(Context ctx, int slot, int maxWaitMs) { return new ConflictOutcome(); }
+    static ConflictOutcome resolveVirtualConflictForPkg(Context ctx, Slot s, String pkg, int maxWaitMs) { return new ConflictOutcome(); }
+    static void invalidateStackCache() { }
     static final class Slot {
         int slot = 1;
         int displayId = 11;
         boolean pulled = false;
+        boolean seenOnVirtual = false;
+        boolean wantFreshFrame = false;
+        long launchedAt = 0L;
+        long lastActionAt = 0L;
         String lastPkg = "com.example.app";
         int activeDisplay() { return pulled ? 0 : displayId; }
     }
@@ -66,6 +74,7 @@ final class VsScreen {
     static void ensureOnVirtual(int slot) { }
     static boolean ensureSlotDisplaySynced(int slot) { return false; }
     static String attachRealScreen(Context ctx, int slot, String app) { return "{\"ok\":true,\"mode\":\"real_screen\"}"; }
+    static String pullToReal(Context ctx, int slot, boolean releaseSlot) { return "{\"ok\":true,\"displayId\":0,\"slotReleased\":" + releaseSlot + "}"; }
     static boolean shouldMigrateRealSlotToVirtual(boolean isPulled, boolean isRealTakeover, String targetPkg, String topDisplay0Pkg, long elapsedMs) {
         return RealScreenPolicy.shouldMigrateToVirtual(isPulled, isRealTakeover, targetPkg, topDisplay0Pkg, elapsedMs);
     }
@@ -81,8 +90,12 @@ final class VsScreen {
     static int displayId(int slot) { return 11; }
     static int activeSlotId() { return 1; }
     static String inputSlot(int slot, String... args) { return "{\"ok\":true}"; }
+    static String inputSlot(int slot, boolean skipChecks, String action, String... args) { return "{\"ok\":true}"; }
+    static void markAction(int slot) { }
+    static boolean isLikelyBlankGrid(int[] samples, int refColor) { return RealScreenPolicy.isLikelyBlankGrid(samples, refColor); }
     static String launch(Context ctx, int slot, String pkg) { return "{\"ok\":true}"; }
     static String createSlot(Context ctx, int slot, boolean forceNew, int w, int h, int d) { return "{\"ok\":true,\"displayId\":11}"; }
+    static String createSlot(Context ctx, int slot, boolean forceNew, int w, int h, int d, boolean updateActive) { return "{\"ok\":true,\"displayId\":11}"; }
     static String moveTask(int fromDid, int toDid) { return "{\"ok\":true}"; }
     static String type(Context ctx, int slot, String text) { return "{\"ok\":true}"; }
     static String type(Context ctx, int slot, String text, boolean clearFirst) { return "{\"ok\":true}"; }

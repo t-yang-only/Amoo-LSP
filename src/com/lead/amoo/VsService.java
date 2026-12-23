@@ -32,6 +32,7 @@ public class VsService extends Service {
     private static final long IDLE_DEMOTE_MS = 15000L;
 
     private static final Object ACTIVITY_LOCK = new Object();
+    private static final java.util.concurrent.atomic.AtomicLong ACTIVITY_SEQ = new java.util.concurrent.atomic.AtomicLong(0L);
     private static final AtomicBoolean WORKER_STARTED = new AtomicBoolean(false);
     private static final AtomicInteger ACTIVE_TASKS = new AtomicInteger(0);
     private static volatile VsService sInstance;
@@ -47,6 +48,7 @@ public class VsService extends Service {
     }
 
     static void notifyActivity() {
+        ACTIVITY_SEQ.incrementAndGet();
         synchronized (ACTIVITY_LOCK) {
             ACTIVITY_LOCK.notifyAll();
         }
@@ -253,9 +255,12 @@ public class VsService extends Service {
                             }
 
                             long waitMs = hasPulled ? 2000L : 5000L;
-                            synchronized (ACTIVITY_LOCK) {
-                                if (isActiveWork()) {
-                                    try { ACTIVITY_LOCK.wait(waitMs); } catch (InterruptedException ie) { break; }
+                            long seenSeq = ACTIVITY_SEQ.get();
+                            if (isActiveWork()) {
+                                synchronized (ACTIVITY_LOCK) {
+                                    if (ACTIVITY_SEQ.get() == seenSeq) {
+                                        try { ACTIVITY_LOCK.wait(waitMs); } catch (InterruptedException ie) { break; }
+                                    }
                                 }
                             }
                             continue;
@@ -284,18 +289,25 @@ public class VsService extends Service {
                                 }
                             } else {
                                 long rem = IDLE_DEMOTE_MS - elapsed;
-                                synchronized (ACTIVITY_LOCK) {
-                                    if (!isActiveWork() && sInstance != null) {
-                                        try { ACTIVITY_LOCK.wait(rem); } catch (InterruptedException ie) { break; }
+                                long seenSeq = ACTIVITY_SEQ.get();
+                                if (!isActiveWork() && sInstance != null) {
+                                    synchronized (ACTIVITY_LOCK) {
+                                        if (ACTIVITY_SEQ.get() == seenSeq && sInstance != null) {
+                                            try { ACTIVITY_LOCK.wait(rem); } catch (InterruptedException ie) { break; }
+                                        }
                                     }
                                 }
                             }
                         } else {
                             // Completely idle & demoted: park indefinitely -> 0 wakeups/day!
                             idleSinceMs = 0L;
-                            synchronized (ACTIVITY_LOCK) {
-                                while (!isActiveWork() && sInstance == null) {
-                                    try { ACTIVITY_LOCK.wait(); } catch (InterruptedException ie) { return; }
+                            while (!isActiveWork() && sInstance == null) {
+                                long seenSeq = ACTIVITY_SEQ.get();
+                                if (isActiveWork() || sInstance != null) break;
+                                synchronized (ACTIVITY_LOCK) {
+                                    if (ACTIVITY_SEQ.get() == seenSeq && sInstance == null) {
+                                        try { ACTIVITY_LOCK.wait(); } catch (InterruptedException ie) { return; }
+                                    }
                                 }
                             }
                         }

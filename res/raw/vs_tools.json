@@ -1,356 +1,836 @@
 [
   {
     "name": "fs_list",
-    "description": "直接列出手机本地存储目录与文件（默认 /storage/emulated/0，无需打开文件管理或虚拟屏）。",
+    "description": "直接列出手机本地目录与文件（严禁为此打开文件管理 App 或虚拟屏）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "目录或文件路径（如 Download / DCIM / Documents / LLM）" },
-        "recursive": { "type": "string", "description": "是否递归列出（true/false）" },
-        "max_depth": { "type": "string", "description": "递归深度 1..5" },
-        "limit": { "type": "string", "description": "最多返回条数" }
+        "path": {
+          "type": "string",
+          "description": "可选：目录或文件路径，相对路径默认以 /storage/emulated/0 为根（如 Download / DCIM / Documents / LLM），留空列存储根目录"
+        },
+        "recursive": {
+          "type": "string",
+          "description": "可选：true/false，默认 false"
+        },
+        "max_depth": {
+          "type": "string",
+          "description": "可选：递归深度 1..5，默认 2"
+        },
+        "limit": {
+          "type": "string",
+          "description": "可选：最多返回条数，默认 120"
+        }
       },
       "required": []
     }
   },
   {
     "name": "fs_move",
-    "description": "直接移动或重命名本机文件或文件夹（无需打开文件管理 App 或虚拟屏）。",
+    "description": "直接移动或重命名本机文件/文件夹（秒级完成，绝不打开文件管理或虚拟屏）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "from": { "type": "string", "description": "源文件或目录路径" },
-        "to": { "type": "string", "description": "目标路径或目标目录" },
-        "overwrite": { "type": "string", "description": "是否覆盖已存在目标（true/false）" }
+        "from": {
+          "type": "string",
+          "description": "源文件或目录路径（如 Download/a.pdf 或 /storage/emulated/0/Download/a.pdf）"
+        },
+        "to": {
+          "type": "string",
+          "description": "目标路径或目标目录（目标为已存在目录时自动移入并保留原文件名）"
+        },
+        "overwrite": {
+          "type": "string",
+          "description": "可选：目标已存在时是否覆盖，true/false，默认 false"
+        }
       },
-      "required": ["from", "to"]
+      "required": [
+        "from",
+        "to"
+      ]
     }
   },
   {
     "name": "fs_copy",
-    "description": "直接复制本机文件或目录。",
+    "description": "直接复制本机文件或目录",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "from": { "type": "string", "description": "源文件或目录路径" },
-        "to": { "type": "string", "description": "目标路径或目标目录" },
-        "overwrite": { "type": "string", "description": "是否覆盖已存在目标" }
+        "from": {
+          "type": "string",
+          "description": "源文件或目录路径"
+        },
+        "to": {
+          "type": "string",
+          "description": "目标路径或目标目录"
+        },
+        "overwrite": {
+          "type": "string",
+          "description": "可选：是否覆盖已存在目标，默认 false"
+        }
       },
-      "required": ["from", "to"]
+      "required": [
+        "from",
+        "to"
+      ]
     }
   },
   {
     "name": "fs_mkdir",
-    "description": "直接在本机存储新建文件夹。",
+    "description": "直接在本机存储创建文件夹",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "目录路径" }
+        "path": {
+          "type": "string",
+          "description": "要创建的目录路径（自动创建多级父目录）"
+        }
       },
-      "required": ["path"]
+      "required": [
+        "path"
+      ]
     }
   },
   {
     "name": "fs_delete",
-    "description": "直接删除本机文件或目录（顶层核心目录受保护）。",
+    "description": "直接删除本机文件或目录",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "文件或目录路径" },
-        "recursive": { "type": "string", "description": "删除非空目录时传 true" }
+        "path": {
+          "type": "string",
+          "description": "要删除的文件或目录路径（顶层核心目录受保护）"
+        },
+        "recursive": {
+          "type": "string",
+          "description": "可选：删除非空目录时传 true，默认 false"
+        }
       },
-      "required": ["path"]
+      "required": [
+        "path"
+      ]
     }
   },
   {
     "name": "fs_read",
-    "description": "直接读取本机文本文件内容。",
+    "description": "直接读取本机文本文件内容",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "文件路径" },
-        "max_chars": { "type": "string", "description": "最大读取字符数" }
+        "path": {
+          "type": "string",
+          "description": "要读取的文本文件路径"
+        },
+        "max_chars": {
+          "type": "string",
+          "description": "可选：最多读取字符数，默认 32000"
+        }
       },
-      "required": ["path"]
+      "required": [
+        "path"
+      ]
     }
   },
   {
     "name": "fs_write",
-    "description": "直接写入或追加本机文本文件。",
+    "description": "直接写入或追加本机文本文件",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "文件路径" },
-        "content": { "type": "string", "description": "UTF-8 文本内容" },
-        "append": { "type": "string", "description": "是否追加（true/false）" }
+        "path": {
+          "type": "string",
+          "description": "要写入的文件路径（自动建父目录）"
+        },
+        "content": {
+          "type": "string",
+          "description": "UTF-8 文本内容"
+        },
+        "append": {
+          "type": "string",
+          "description": "可选：true 追加写入，false 覆盖写入，默认 false"
+        }
       },
-      "required": ["path", "content"]
+      "required": [
+        "path",
+        "content"
+      ]
     }
   },
   {
     "name": "fs_search",
-    "description": "按文件名关键词在本机存储中快速搜索文件或目录。",
+    "description": "在本机存储中快速按文件名搜索文件或目录",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "query": { "type": "string", "description": "文件名关键词或通配符" },
-        "dir": { "type": "string", "description": "起始目录" },
-        "type": { "type": "string", "description": "file 或 dir" }
+        "query": {
+          "type": "string",
+          "description": "文件名关键词（支持通配符如 *.pdf，不区分大小写）"
+        },
+        "dir": {
+          "type": "string",
+          "description": "可选：搜索起始目录，默认 /storage/emulated/0"
+        },
+        "type": {
+          "type": "string",
+          "description": "可选：file 仅文件 / dir 仅目录"
+        },
+        "max_results": {
+          "type": "string",
+          "description": "可选：最多返回条数，默认 40"
+        }
       },
-      "required": ["query"]
+      "required": [
+        "query"
+      ]
     }
   },
   {
     "name": "sys_cmd",
-    "description": "执行本机轻量 shell 命令（如 df -h / du -sh / date / pm list packages）。",
+    "description": "直接执行高权限本机与 Termux 命令行（默认 Root + Termux PATH，无需打开 Termux 或虚拟屏）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "cmd": { "type": "string", "description": "要执行的命令" },
-        "timeout_sec": { "type": "string", "description": "超时秒数" }
+        "cmd": {
+          "type": "string",
+          "description": "要执行的 shell 命令（默认 Root + Termux 工具链 PATH，可直接用 bash/python3/curl/jq/dumpsys/logcat/am/pm/settings/ss/ip/sqlite3 等）"
+        },
+        "timeout_sec": {
+          "type": "string",
+          "description": "可选：超时秒数 2..90，默认 20"
+        }
       },
-      "required": ["cmd"]
+      "required": [
+        "cmd"
+      ]
     }
   },
   {
-    "name": "kb_list",
-    "description": "列出个性化知识库 (/storage/emulated/0/LLM/) 目录与文件。",
+    "name": "net_capture",
+    "description": "原生可控抓包与网络取证工具（直跑 tcpdump/ss/NetProbe，自动存 pcap 到 /storage/emulated/0/LLM/captures 并返回协议/DNS/主机摘要，严禁开 Termux）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "dir": { "type": "string", "description": "相对子目录" },
-        "recursive": { "type": "string", "description": "是否递归" }
+        "action": {
+          "type": "string",
+          "description": "可选：capture(默认，一次性抓包并出摘要) | start(后台起包) | stop(停包并出摘要) | status(查状态与pcap列表) | inspect(解析pcap或amoo_net日志) | connections(瞬时查活跃连接与网卡路由)"
+        },
+        "iface": {
+          "type": "string",
+          "description": "可选：抓包网卡，默认 any（如 wlan0 / rmnet_data0 / lo）"
+        },
+        "filter": {
+          "type": "string",
+          "description": "可选：tcpdump BPF 过滤表达式（如 port 443 or port 80、host example.com、udp port 53）"
+        },
+        "pkg": {
+          "type": "string",
+          "description": "可选：目标应用名或包名（如 微信 / com.tencent.mm），用于关联活跃连接与标记 pcap 文件名"
+        },
+        "duration_sec": {
+          "type": "string",
+          "description": "可选：抓包时长（capture: 1..60秒默认8秒；start: 5..180秒默认45秒）"
+        },
+        "max_packets": {
+          "type": "string",
+          "description": "可选：最大抓包条数 1..5000，默认 300（后台 start 默认 1000）"
+        },
+        "full_payload": {
+          "type": "string",
+          "description": "可选：true 抓取完整包并提取明文 HTTP 请求头，false 默认 256B 快速摘要"
+        },
+        "file": {
+          "type": "string",
+          "description": "可选：inspect 时指定 pcap 文件名/路径，或传 amoo_net 读取 NetProbe 的 REST/WS 日志"
+        },
+        "grep": {
+          "type": "string",
+          "description": "可选：connections 或 inspect amoo_net 时的关键字过滤"
+        }
       },
       "required": []
     }
   },
   {
-    "name": "kb_read",
-    "description": "读取个性化知识库中的文件。",
+    "name": "shop_search",
+    "description": "购物平台直连搜商品与以图搜款（淘宝拍立淘/京东/拼多多/闲鱼等）：单平台搜款一律直接调用本工具，严禁去文件管理器找图！",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "相对路径或绝对路径" }
+        "platform": {
+          "type": "string",
+          "description": "可选：taobao(默认，淘宝) | jd(京东) | pdd(拼多多) | xianyu(闲鱼) | 1688 | tmall | meituan"
+        },
+        "mode": {
+          "type": "string",
+          "description": "可选：image(以图搜款/拍立淘/拍照购) | text(关键词直达搜索结果页)；留空自动按是否传 query 判定"
+        },
+        "query": {
+          "type": "string",
+          "description": "可选：商品搜索关键词（关键词搜时通过 deep-link 直达搜索结果页）"
+        },
+        "image_path": {
+          "type": "string",
+          "description": "可选：待搜图片路径；留空自动使用本轮对话/最新上传图片（临时文件放 /storage/emulated/0/tmp/）"
+        },
+        "action": {
+          "type": "string",
+          "description": "可选：传 platforms 列出手机已安装的购物平台及支持能力"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：独立显示槽位 1..4"
+        }
       },
-      "required": ["path"]
+      "required": []
     }
   },
   {
-    "name": "kb_write",
-    "description": "创建或覆写个性化知识库文件。",
+    "name": "shop_compare",
+    "description": "零经验 3 虚拟屏×3 并行子代理电商比价（同时在淘宝/京东/拼多多并发搜价、自动点搜索/关弹窗/识风控并按价格排序汇总）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "相对路径" },
-        "content": { "type": "string", "description": "Markdown 内容" }
+        "query": {
+          "type": "string",
+          "description": "可选：比价商品关键词（以图比价可留空，会自动识图提取）"
+        },
+        "mode": {
+          "type": "string",
+          "description": "可选：text(关键词并行比价) | image(以图比价)；留空自动判定"
+        },
+        "platforms": {
+          "type": "string",
+          "description": "可选：逗号分隔平台列表，默认 taobao,jd,pdd"
+        },
+        "image_path": {
+          "type": "string",
+          "description": "可选：以图比价图片路径，留空自动用本轮/最新上传图"
+        },
+        "max_items": {
+          "type": "string",
+          "description": "可选：每个平台最多提取商品数 1..10，默认 5"
+        },
+        "timeout_sec": {
+          "type": "string",
+          "description": "可选：单平台子代理超时秒数 20..120，默认 65"
+        },
+        "keep_open": {
+          "type": "string",
+          "description": "可选：true 比价完成后保留 3 块虚拟屏供查看；默认 false 自动关闭"
+        }
       },
-      "required": ["path", "content"]
+      "required": []
     }
   },
   {
-    "name": "kb_append",
-    "description": "向个性化知识库文件追加内容。",
+    "name": "vs_apps",
+    "description": "冷启动候选应用智能发现：扫描并按任务相关性排序手机已装应用（无知识库经验时优先调用）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "path": { "type": "string", "description": "相对路径" },
-        "content": { "type": "string", "description": "追加内容" }
+        "query": {
+          "type": "string",
+          "description": "可选：任务意图或关键词（如 课表 / 教务 / 账单 / 聊天），用于对本机已装应用做领域相关性打分排序；留空列出已装应用"
+        }
       },
-      "required": ["path", "content"]
-    }
-  },
-  {
-    "name": "kb_search",
-    "description": "在个性化知识库中全文搜索关键词。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "query": { "type": "string", "description": "关键词" },
-        "dir": { "type": "string", "description": "限定子目录" }
-      },
-      "required": ["query"]
+      "required": []
     }
   },
   {
     "name": "vs_open",
-    "description": "在虚拟屏里打开一个第三方 App（支持应用名或包名；普通文件整理请用 fs_* 切勿打开文件管理）。",
+    "description": "在独立显示中打开第三方 App 或直达 Deep-Link（仅限必须 GUI 操作的应用）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "app": { "type": "string", "description": "应用名或包名，如 微信 / 淘宝 / com.wisedu.cpdaily" },
-        "pkg": { "type": "string", "description": "兼容字段：应用包名" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
+        "app": {
+          "type": "string",
+          "description": "应用名或包名，如 微信 / 淘宝 / 日历 / 设置（注意：文件移动整理请用 fs_*，不要打开文件管理；购物查同款请用 shop_search）"
+        },
+        "uri": {
+          "type": "string",
+          "description": "可选：Deep-Link URI，直接跳进目标页面跳过首页广告（如 taobao://s.taobao.com/search?q=耳机）"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：独立显示槽位 1..4，不填则用当前默认槽位"
+        }
       },
       "required": []
     }
   },
   {
     "name": "vs_attach_real",
-    "description": "接管真实主屏（displayId=0）进行点击与填表操作；若用户中途切换去其他应用或桌面，目标页面将自动无缝转入虚拟屏继续任务。",
+    "description": "接管真实主屏（displayId=0）进行点击与填表操作；用户切去其他应用或桌面时自动迁入虚拟屏继续执行",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "app": { "type": "string", "description": "可选：应用名或包名；留空自动接管当前真屏上的目标应用" },
-        "slot": { "type": "string", "description": "可选：备用虚拟屏槽位 1..4" }
+        "app": {
+          "type": "string",
+          "description": "可选：要接管到真屏的应用名或包名；留空则自动接管当前真屏上的表单/目标应用"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：备用虚拟屏槽位 1..4（用户切后台时无缝迁入）"
+        }
       },
       "required": []
     }
   },
   {
-    "name": "vs_wait_user",
-    "description": "遇到密码/验证码输入或未完整声明支付确认时暂停任务，切至真屏并在悬浮图标亮起提醒标志，待用户操作完成后无缝继续。",
+    "name": "vs_pull_to_real",
+    "description": "把后台独立显示里的目标页面真正拉到手机主屏幕（displayId=0）供用户查看或亲自操作！用户说「打开我看看/拉到主屏幕/拿出来我操作」时必须调用。",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "kind": { "type": "string", "description": "password / payment / captcha / confirm" },
-        "title": { "type": "string", "description": "短标题" },
-        "message": { "type": "string", "description": "提醒用户需要完成的操作说明" },
-        "pull_to_real": { "type": "string", "description": "是否自动拉到真屏（默认 true）" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
-      },
-      "required": ["kind", "message"]
-    }
-  },
-  {
-    "name": "ask_user",
-    "description": "在当前对话中弹出交互式选项卡片（复用 Amoo 原生选项卡片）供用户直接选择，绝不结束对话；用户选完后同轮继续完成任务。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "question": { "type": "string", "description": "问题标题" },
-        "options": { "type": "array", "items": { "type": "string" }, "description": "选项列表" },
-        "subtitle": { "type": "string", "description": "可选副标题说明" },
-        "multi_select": { "type": "string", "description": "是否多选（true/false）" }
-      },
-      "required": ["question", "options"]
-    }
-  },
-  {
-    "name": "vs_see",
-    "description": "截取虚拟屏实时画面并返回图片路径和尺寸。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
+        "slot": {
+          "type": "string",
+          "description": "可选：要拉到手机主屏幕的独立显示槽位 1..4，不填则用当前槽位"
+        },
+        "release_slot": {
+          "type": "string",
+          "description": "可选：true（默认）拉到主屏幕后释放空虚屏并保留应用在前台供用户操作；false 保留虚屏句柄以便后续拉回"
+        }
       },
       "required": []
+    }
+  },
+  {
+    "name": "vs_list",
+    "description": "列出当前所有运行中的独立显示槽位与任务",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": []
+    }
+  },
+  {
+    "name": "vs_switch",
+    "description": "切换当前活动独立显示槽位",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slot": {
+          "type": "string",
+          "description": "要切换到的槽位号 1..4"
+        }
+      },
+      "required": [
+        "slot"
+      ]
     }
   },
   {
     "name": "vs_tap",
-    "description": "视觉+控件双信号融合点击：可同时传 text/desc 与 fx/fy（0..1）精准消歧命中。",
+    "description": "视觉+控件双信号融合点击：支持 text/desc、fx/fy（0..1）或同时传入以消歧并精准命中",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "text": { "type": "string", "description": "控件文字" },
-        "desc": { "type": "string", "description": "控件描述" },
-        "fx": { "type": "number", "description": "横向比例 0..1" },
-        "fy": { "type": "number", "description": "纵向比例 0..1" },
-        "x": { "type": "number", "description": "绝对像素 x" },
-        "y": { "type": "number", "description": "绝对像素 y" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
+        "text": {
+          "type": "string",
+          "description": "可选：控件上显示的文字或描述（如 搜索 / 确认 / 详情）"
+        },
+        "desc": {
+          "type": "string",
+          "description": "可选：控件 contentDescription"
+        },
+        "fx": {
+          "type": "string",
+          "description": "可选：视觉比例横坐标 0..1（强烈建议配合 text 同时传入以消歧同名控件，或在 WebView/图片按钮时单独使用）"
+        },
+        "fy": {
+          "type": "string",
+          "description": "可选：视觉比例纵坐标 0..1（与 fx 配合使用）"
+        },
+        "x": {
+          "type": "string",
+          "description": "可选：像素横坐标（与 y 配合使用）"
+        },
+        "y": {
+          "type": "string",
+          "description": "可选：像素纵坐标（与 x 配合使用）"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "vs_type",
+    "description": "向当前输入框输入文字（若检测到密码/验证码框将自动暂停提醒用户亲自输入）",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "要输入的文字（支持中文）"
+        },
+        "clear": {
+          "type": "string",
+          "description": "可选：true 先全选清空原有内容再输入（填表改写推荐），默认 false"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "vs_wait_user",
+    "description": "遇到密码/验证码输入或未完整声明支付确认时暂停任务，在悬浮图标亮起提醒标志并等待用户亲自操作完成后继续",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "description": "等待类型：password（密码/PIN）/ payment（未完整声明支付确认）/ captcha（验证码/认证）/ confirm（人工确认）"
+        },
+        "title": {
+          "type": "string",
+          "description": "可选：短标题，如 需手动输入密码 / 待确认支付"
+        },
+        "message": {
+          "type": "string",
+          "description": "提醒用户具体需要完成的操作说明"
+        },
+        "pull_to_real": {
+          "type": "string",
+          "description": "可选：true 自动将虚拟屏任务拉到真屏供用户操作，默认 true"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    }
+  },
+  {
+    "name": "ask_user",
+    "description": "在当前对话中弹出交互式选项卡片让用户直接点选（复用 Amoo 原生选项卡片，绝不结束对话；用户选完后立刻继续执行）",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "description": "向用户展示的问题标题"
+        },
+        "options": {
+          "type": "array",
+          "description": "清晰简短的选项列表，如 [\"方案A\", \"方案B\", \"取消\"]",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subtitle": {
+          "type": "string",
+          "description": "可选：补充说明文字"
+        },
+        "multi_select": {
+          "type": "string",
+          "description": "可选：true 允许多选，false 单选（默认 false）"
+        }
+      },
+      "required": [
+        "question",
+        "options"
+      ]
+    }
+  },
+  {
+    "name": "vs_key",
+    "description": "向当前屏幕发送系统按键（如返回 back、回车 enter）",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "按键名或键码：back / enter / home / del 或 Android keycode 数字"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
+      },
+      "required": [
+        "key"
+      ]
+    }
+  },
+  {
+    "name": "vs_see",
+    "description": "视觉+控件同步双方案：截取实时画面并读取控件树；支持可选 fx1/fy1/fx2/fy2 局部放大裁剪或 region 分半高清放大（标尺仍保持全屏归一化坐标）",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        },
+        "question": {
+          "type": "string",
+          "description": "可选：视觉重点关注问题（同步视觉+控件双方案识别）"
+        },
+        "fx1": {
+          "type": "string",
+          "description": "可选：局部放大裁剪左上角 x（0..1）"
+        },
+        "fy1": {
+          "type": "string",
+          "description": "可选：局部放大裁剪左上角 y（0..1）"
+        },
+        "fx2": {
+          "type": "string",
+          "description": "可选：局部放大裁剪右下角 x（0..1）"
+        },
+        "fy2": {
+          "type": "string",
+          "description": "可选：局部放大裁剪右下角 y（0..1）"
+        },
+        "region": {
+          "type": "string",
+          "description": "可选：局部高清放大区域 full(默认全屏) | top(上半屏 0..0.58) | middle(中屏 0.22..0.78) | bottom(下半屏 0.42..1.0)，标尺仍为全屏 0.1~0.9 坐标"
+        }
       },
       "required": []
     }
   },
   {
     "name": "vs_nodes",
-    "description": "读虚拟屏当前可见控件树（已过滤隐藏/零尺寸节点）。",
+    "description": "读取当前界面控件树（文字+desc+bounds 坐标）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
       },
       "required": []
-    }
-  },
-  {
-    "name": "vs_swipe",
-    "description": "在虚拟屏上滑动。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "fx1": { "type": "number", "description": "起点横向比例 0..1" },
-        "fy1": { "type": "number", "description": "起点纵向比例 0..1" },
-        "fx2": { "type": "number", "description": "终点横向比例 0..1" },
-        "fy2": { "type": "number", "description": "终点纵向比例 0..1" },
-        "dur": { "type": "number", "description": "持续时间毫秒" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
-      },
-      "required": ["fx1", "fy1", "fx2", "fy2"]
-    }
-  },
-  {
-    "name": "vs_type",
-    "description": "向虚拟屏当前输入框输入文字（支持中文）。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "text": { "type": "string", "description": "要输入的文本" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
-      },
-      "required": ["text"]
-    }
-  },
-  {
-    "name": "vs_key",
-    "description": "向虚拟屏发送按键（back / enter / home / del 或 keycode）。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "key": { "type": "string", "description": "按键名或键码" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
-      },
-      "required": ["key"]
-    }
-  },
-  {
-    "name": "vs_cmd",
-    "description": "执行自定义手机口令（如 检查root / 列出应用 / back / 知识 索引）。",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "cmd": { "type": "string", "description": "口令文本" },
-        "slot": { "type": "string", "description": "可选槽位 1..4" }
-      },
-      "required": ["cmd"]
     }
   },
   {
     "name": "vs_close",
-    "description": "关闭虚拟屏与悬浮图标，可自由决定是否同时杀掉应用进程（kill_app=true 杀进程，false 保留进程仅关虚屏与悬浮标）。",
+    "description": "关闭独立显示与悬浮图标（可自由决定是否杀掉应用进程）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "slot": { "type": "string", "description": "可选槽位 1..4" },
-        "all": { "type": "string", "description": "传 true 关闭全部" },
-        "kill_app": { "type": "string", "description": "可选：true 杀掉应用进程，false 保留应用进程仅关虚屏与悬浮标" }
+        "slot": {
+          "type": "string",
+          "description": "可选：要关闭的槽位 1..4"
+        },
+        "all": {
+          "type": "string",
+          "description": "可选：传 true 关闭全部独立显示"
+        },
+        "kill_app": {
+          "type": "string",
+          "description": "可选：true 同时杀掉虚拟屏内应用进程，false 仅关闭虚拟屏与悬浮图标并保留应用进程（留空遵循设置默认）"
+        }
       },
       "required": []
     }
   },
   {
-    "name": "vs_search",
-    "description": "联网搜索（Tavily）：返回网页标题、链接、摘要。",
+    "name": "vs_cmd",
+    "description": "执行备用口令",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "query": { "type": "string", "description": "搜索关键词" },
-        "max_results": { "type": "number", "description": "返回条数 1..8" }
+        "cmd": {
+          "type": "string",
+          "description": "口令，如 检查root / 列出应用 / back / 知识 索引"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
       },
-      "required": ["query"]
+      "required": [
+        "cmd"
+      ]
     }
   },
   {
-    "name": "vs_draw",
-    "description": "AI 生图：按提示词生成图片并保存到本机，返回路径。",
+    "name": "vs_swipe",
+    "description": "在屏幕上滑动（用于列表滚动或下拉框翻页）",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "prompt": { "type": "string", "description": "画面描述" },
-        "size": { "type": "string", "description": "尺寸，默认 1024x1024" }
+        "fx1": {
+          "type": "string",
+          "description": "起点 x 比例 0..1"
+        },
+        "fy1": {
+          "type": "string",
+          "description": "起点 y 比例 0..1"
+        },
+        "fx2": {
+          "type": "string",
+          "description": "终点 x 比例 0..1"
+        },
+        "fy2": {
+          "type": "string",
+          "description": "终点 y 比例 0..1"
+        },
+        "slot": {
+          "type": "string",
+          "description": "可选：槽位 1..4"
+        }
       },
-      "required": ["prompt"]
+      "required": [
+        "fx1",
+        "fy1",
+        "fx2",
+        "fy2"
+      ]
+    }
+  },
+  {
+    "name": "kb_list",
+    "description": "列出个性化知识库目录与文件（返回相对路径与绝对路径）",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "dir": {
+          "type": "string",
+          "description": "可选：相对目录，如 me / memory / apps / tasks / skills / uploads / scratch，留空列根目录"
+        },
+        "recursive": {
+          "type": "string",
+          "description": "可选：true/false，默认 true"
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "kb_read",
+    "description": "读取个性化知识库中的文件内容",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "知识库相对路径（或 /storage/emulated/0/LLM/... 绝对路径），如 INDEX.md / me/profile.md / apps/jinrixiaoyuan.md"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "kb_write",
+    "description": "自由创建或覆写个性化知识库文件",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "要创建或覆写的相对路径（自动建父目录），如 apps/jinrixiaoyuan.md 或 memory/daily/2026-12-21.md"
+        },
+        "content": {
+          "type": "string",
+          "description": "完整 Markdown 文本内容"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "kb_append",
+    "description": "向个性化知识库文件末尾追加内容",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "要追加的相对路径（不存在则自动创建），如 memory/long_term.md 或 me/preferences.md"
+        },
+        "content": {
+          "type": "string",
+          "description": "要追加的 Markdown 文本内容"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "kb_edit",
+    "description": "精确局部编辑个性化知识库文件",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "要修改的文件相对路径"
+        },
+        "target": {
+          "type": "string",
+          "description": "要被替换的原文本片段（精确匹配）"
+        },
+        "replacement": {
+          "type": "string",
+          "description": "替换后的新文本"
+        }
+      },
+      "required": [
+        "path",
+        "target",
+        "replacement"
+      ]
+    }
+  },
+  {
+    "name": "kb_search",
+    "description": "在个性化知识库中全文搜索关键词",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "搜索关键词"
+        },
+        "dir": {
+          "type": "string",
+          "description": "可选：限定搜索子目录，如 apps / memory / uploads"
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "kb_delete",
+    "description": "删除知识库中的草稿或废弃文件",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "要删除的知识库文件相对路径（如 scratch/tmp.md）"
+        }
+      },
+      "required": [
+        "path"
+      ]
     }
   }
 ]

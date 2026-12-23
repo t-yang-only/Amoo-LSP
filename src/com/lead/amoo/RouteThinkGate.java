@@ -29,6 +29,9 @@ final class RouteThinkGate {
     private static final String C_IDENTITY_G = "com.stepos.agentframework.adapter.agentbus.G";
 
     private static volatile boolean installed;
+    /** Session ids that had a handoff injected for the current chat.send; committed only on success. */
+    private static final java.util.Set<String> sPendingHandoffCommit =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
     private static volatile Object sThirdPartClient;
     private static volatile Method sThirdPartA0;
 
@@ -278,7 +281,7 @@ final class RouteThinkGate {
                             Object rawObj = fGetContent.invoke(p.args[1]);
                             if (rawObj instanceof String) {
                                 String rawText = (String) rawObj;
-                                // Report official auto turn to AuditStore + update user_prompt context for AI Reviewer
+                                // Report official auto turn to AuditStore + unified cross-route history
                                 try {
                                     JSONObject ev = new JSONObject();
                                     ev.put("kind", "official_turn");
@@ -288,15 +291,53 @@ final class RouteThinkGate {
                                     ev.put("prompt_tokens", ChatRelay.estimateTokens(rawText));
                                     VsBridge.postAsync(Hook.app(), "/vs/audit/event", ev.toString());
                                 } catch (Throwable ignore) { }
+                                try {
+                                    if (!sid.isEmpty() && !rawText.trim().isEmpty()) {
+                                        JSONObject rec = new JSONObject();
+                                        rec.put("cid", sid);
+                                        rec.put("role", "user");
+                                        rec.put("route", "official_auto");
+                                        rec.put("text", rawText);
+                                        VsBridge.postAsync(Hook.app(), "/vs/history/record", rec.toString());
+                                    }
+                                } catch (Throwable ignore) { }
 
                                 if (fCopyDefault != null) {
                                     boolean alreadyInj = OfficialAutoBridge.hasInjectedSession(sid);
-                                    boolean tavilyReady = Store.bool(cfg, Store.K_USE_CUSTOM_SEARCH, true)
-                                            && !Store.str(cfg, Store.K_SEARCH_KEY, "").trim().isEmpty();
-                                    boolean customImgReady = Store.bool(cfg, Store.K_USE_CUSTOM_IMAGE, true)
-                                            && !Store.str(cfg, Store.K_IMAGE_KEY, "").trim().isEmpty();
+                                    boolean tavilyReady = Store.isCustomSearchReady(cfg);
+                                    boolean customImgReady = Store.isCustomImageReady(cfg);
+                                    String imgModel = Store.effectiveImageModel(cfg);
+                                    String kbRoot = Store.effectiveKbRoot(cfg);
+                                    String kbBoot = "";
+                                    if (!alreadyInj && Store.bool(cfg, Store.K_KB_AUTO_INJECT, true)) {
+                                        try {
+                                            String br = VsBridge.get(Hook.app(), "/vs/kb/bootstrap?max=2200");
+                                            if (br != null && br.trim().startsWith("{")) {
+                                                JSONObject bj = new JSONObject(br);
+                                                if (bj.optBoolean("ok", false)) kbBoot = bj.optString("text", "");
+                                            }
+                                        } catch (Throwable ignore) { }
+                                    }
+                                    String handoff = "";
+                                    if (!sid.isEmpty()) {
+                                        try {
+                                            // Peek only: do NOT mark pending custom turns as seen until the send succeeds.
+                                            String hr = VsBridge.get(Hook.app(), "/vs/history/handoff?cid="
+                                                    + java.net.URLEncoder.encode(sid, "UTF-8") + "&commit=false");
+                                            if (hr != null && hr.trim().startsWith("{")) {
+                                                JSONObject hj = new JSONObject(hr);
+                                                if (hj.optBoolean("ok", false)) handoff = hj.optString("text", "");
+                                            }
+                                        } catch (Throwable ignore) { }
+                                    }
+                                    if (!handoff.isEmpty() && !sid.isEmpty()) sPendingHandoffCommit.add(sid);
+                                    String baseText = rawText;
+                                    if (handoff != null && !handoff.trim().isEmpty() && !baseText.contains(OfficialAutoBridge.HANDOFF_MARKER)) {
+                                        baseText = baseText + "\n\n" + handoff.trim();
+                                    }
                                     String aug = OfficialAutoBridge.augmentOfficialMessageContent(
-                                            rawText, true, alreadyInj, tavilyReady, customImgReady);
+                                            baseText, true, alreadyInj, tavilyReady, customImgReady,
+                                            imgModel, kbRoot, kbBoot);
                                     if (aug != null && !aug.equals(rawText)) {
                                         // Kotlin Message.copy$default bitmask 253 (0xFD): keep all fields except content (bit 1 = 0)
                                         Object copied = fCopyDefault.invoke(null,
@@ -306,8 +347,10 @@ final class RouteThinkGate {
                                             p.args[1] = copied;
                                             if (!alreadyInj) OfficialAutoBridge.markSessionInjected(sid);
                                             XposedBridge.log("AmooLsp: official chat.send wire-injected "
-                                                    + (alreadyInj ? "tavily-hint" : "device-tools-guide")
-                                                    + " sid=" + sid + " tavily=" + tavilyReady);
+                                                    + (alreadyInj ? "turn-hint" : "guide+kb")
+                                                    + " sid=" + sid + " tavily=" + tavilyReady
+                                                    + " draw=" + customImgReady + " imgModel=" + imgModel
+                                                    + " handoff=" + (!handoff.isEmpty()));
                                         }
                                     }
                                 }
@@ -316,6 +359,17 @@ final class RouteThinkGate {
                     } catch (Throwable t) {
                         Hook.log("officialThinking", t);
                     }
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam p) {
+                    try {
+                        if (p.getThrowable() != null) return;
+                        String sid = (p.args != null && p.args.length > 0 && p.args[0] instanceof String) ? (String) p.args[0] : "";
+                        if (sid.isEmpty() || !sPendingHandoffCommit.remove(sid)) return;
+                        VsBridge.postAsync(Hook.app(), "/vs/history/handoff?cid="
+                                + java.net.URLEncoder.encode(sid, "UTF-8") + "&commit=true", "{}");
+                    } catch (Throwable ignore) { }
                 }
             });
             XposedBridge.log("AmooLsp: routethink hooked ClawChannelAgentBusBinding#O");

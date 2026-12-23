@@ -15,6 +15,7 @@ public class Bitmap {
     public boolean isMutable() { return mutable; }
     public Bitmap copy(Config c, boolean m) { return new Bitmap(w, h, c, m); }
     public static Bitmap createScaledBitmap(Bitmap s, int nw, int nh, boolean filter) { return new Bitmap(nw, nh, s.cfg, true); }
+    public static Bitmap createBitmap(Bitmap s, int x, int y, int w, int h) { return new Bitmap(w, h, s.cfg, true); }
     public boolean compress(CompressFormat fmt, int q, OutputStream out) { return true; }
     public void recycle() { }
 }

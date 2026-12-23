@@ -68,6 +68,7 @@ final class VsUi {
                         + "mkdir -p /data/local/tmp/dalvik-cache; "
                         + "nohup env ANDROID_DATA=/data/local/tmp CLASSPATH=\"$APK:/system/framework/uiautomator.jar\" "
                         + "/system/bin/app_process /system/bin com.lead.amoo.VsUiDaemon --idle-ms " + VsUiDaemon.DEFAULT_IDLE_MS
+                        + " --token " + SuExec.shQuote(VsServer.tokenValue() == null ? "" : VsServer.tokenValue())
                         + " > /data/local/tmp/vs_ui_daemon.log 2>&1 < /dev/null & fi";
                 SuExec.run(sc, 4000L);
                 for (int i = 0; i < 12; i++) {
@@ -92,7 +93,7 @@ final class VsUi {
             @Override public void run() {
                 HttpURLConnection c = null;
                 try {
-                    URL u = new URL("http://127.0.0.1:9300/shutdown");
+                    URL u = new URL(withTok("http://127.0.0.1:9300/shutdown"));
                     c = (HttpURLConnection) u.openConnection();
                     c.setConnectTimeout(400);
                     c.setReadTimeout(600);
@@ -107,7 +108,19 @@ final class VsUi {
         t.start();
     }
 
+    /** Appends the local X-Amoo-Vs-equivalent token query param expected by VsUiDaemon (9300). */
+    private static String withTok(String url) {
+        try {
+            String tok = VsServer.tokenValue();
+            if (tok == null || tok.isEmpty()) return url;
+            return url + (url.indexOf('?') >= 0 ? "&" : "?") + "tok=" + URLEncoder.encode(tok, "UTF-8");
+        } catch (Throwable ignore) {
+            return url;
+        }
+    }
+
     private static String httpGetWithWake(String urlStr, int readTimeoutMs) {
+        urlStr = withTok(urlStr);
         String r = httpGet(urlStr, readTimeoutMs);
         if (r != null && r.contains("ui server not reachable")) {
             ensureWatcherRunning();
@@ -120,14 +133,14 @@ final class VsUi {
         String r = httpGetWithWake("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
         if (displayId > 0 && r != null && r.contains("\"nodes\":[]")) {
             try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
-            String r2 = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
+            String r2 = httpGet(withTok("http://127.0.0.1:9300/dump?display=" + displayId), 8000);
             if (r2 != null && !r2.contains("\"nodes\":[]")) return r2;
             return r2 != null ? r2 : r;
         }
         if (displayId == 0 && r != null && r.contains("\"nodes\":[]")) {
             try {
                 wakeAndUnlock();
-                String r2 = httpGet("http://127.0.0.1:9300/dump?display=" + displayId, 8000);
+                String r2 = httpGet(withTok("http://127.0.0.1:9300/dump?display=" + displayId), 8000);
                 if (r2 != null && !r2.contains("\"nodes\":[]")) return r2;
             } catch (Throwable ignore) { }
         }
@@ -145,9 +158,20 @@ final class VsUi {
         }
     }
 
-    /** 请求内置 VsUiDaemon 用 UiAutomation.injectInputEvent 注入触摸点击。 */
+    /** 请求内置 VsUiDaemon 用 UiAutomation.injectInputEvent 注入触摸点击（~15-40ms，远快于 /system/bin/input）。 */
     static String injectClick(int displayId, int x, int y) {
-        return httpGetWithWake("http://127.0.0.1:9300/click?display=" + displayId + "&x=" + x + "&y=" + y, 5000);
+        return httpGetWithWake("http://127.0.0.1:9300/click?display=" + displayId + "&x=" + x + "&y=" + y, 4000);
+    }
+
+    /** 请求内置 VsUiDaemon 用 UiAutomation.injectInputEvent 注入滑动。 */
+    static String injectSwipe(int displayId, int x1, int y1, int x2, int y2, int durMs) {
+        return httpGetWithWake("http://127.0.0.1:9300/swipe?display=" + displayId
+                + "&x1=" + x1 + "&y1=" + y1 + "&x2=" + x2 + "&y2=" + y2 + "&dur=" + durMs, 5000);
+    }
+
+    /** 请求内置 VsUiDaemon 用 UiAutomation.injectInputEvent 注入按键。 */
+    static String injectKey(int displayId, int keyCode) {
+        return httpGetWithWake("http://127.0.0.1:9300/key?display=" + displayId + "&keycode=" + keyCode, 4000);
     }
 
     /** 请求内置 VsUiDaemon 用无障碍 ACTION_SET_TEXT 直接写入 UTF-8 文本（支持中文/符号，无需剪贴板）。 */

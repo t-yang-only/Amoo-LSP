@@ -78,6 +78,45 @@ final class VsScreen {
     }
 
     private static final Object CLIPBOARD_LOCK = new Object();
+    private static final Object STACK_CACHE_LOCK = new Object();
+    private static final long STACK_CACHE_TTL_MS = 600L;
+    private static volatile String sStackCacheOutput = null;
+    private static volatile long sStackCacheAt = 0L;
+
+    static void invalidateStackCache() {
+        synchronized (STACK_CACHE_LOCK) {
+            sStackCacheOutput = null;
+            sStackCacheAt = 0L;
+        }
+    }
+
+    private static String cachedStackList() {
+        long now = SystemClock.uptimeMillis();
+        synchronized (STACK_CACHE_LOCK) {
+            if (sStackCacheOutput != null && (now - sStackCacheAt) < STACK_CACHE_TTL_MS) {
+                return sStackCacheOutput;
+            }
+        }
+        try {
+            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            if (!sr.timedOut && sr.output != null) {
+                synchronized (STACK_CACHE_LOCK) {
+                    sStackCacheOutput = sr.output;
+                    sStackCacheAt = SystemClock.uptimeMillis();
+                }
+                return sr.output;
+            }
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    static void markAction(int slot) {
+        Slot s = getSlot(slot);
+        if (s != null) {
+            s.lastActionAt = SystemClock.uptimeMillis();
+            s.wantFreshFrame = true;
+        }
+    }
 
     static final class Slot {
         final int slot;
@@ -92,6 +131,7 @@ final class VsScreen {
         int flagsUsed = 0;
         volatile Bitmap latest;
         volatile long latestAt = 0L;
+        volatile long lastActionAt = 0L;
         volatile String lastPkg = "";
         volatile long launchedAt = 0L;
         volatile boolean seenOnVirtual = false;
@@ -338,6 +378,12 @@ final class VsScreen {
     }
 
     static String createSlot(Context ctx, int reqSlot, boolean forceNew, int w, int h, int d) {
+        return createSlot(ctx, reqSlot, forceNew, w, h, d, true);
+    }
+
+    static String createSlot(Context ctx, int reqSlot, boolean forceNew, int w, int h, int d, boolean updateActive) {
+        String retJson = null;
+        boolean notifyChanged = false;
         synchronized (LOCK) {
             int slot = reqSlot;
             if (slot <= 0) {
@@ -374,8 +420,10 @@ final class VsScreen {
 
             Slot existing = SLOTS.get(slot);
             if (existing != null && existing.displayId >= 0 && existing.width == nw && existing.height == nh) {
-                activeSlot = slot;
-                syncLegacyPulled(existing);
+                if (updateActive) {
+                    activeSlot = slot;
+                    syncLegacyPulled(existing);
+                }
                 return "{\"ok\":true,\"slot\":" + slot + ",\"name\":\"" + esc(existing.name)
                         + "\",\"displayId\":" + existing.displayId + ",\"width\":" + nw
                         + ",\"height\":" + nh + ",\"dpi\":" + existing.dpi + ",\"reused\":true}";
@@ -501,14 +549,16 @@ final class VsScreen {
                 s.dpi = ndpi;
                 s.flagsUsed = usedFlags;
                 SLOTS.put(slot, s);
-                if (!forceNew || SLOTS.size() == 1 || SLOTS.get(activeSlot) == null) {
+                if (updateActive && (!forceNew || SLOTS.size() == 1 || SLOTS.get(activeSlot) == null)) {
+                    activeSlot = slot;
+                    syncLegacyPulled(s);
+                } else if (SLOTS.size() == 1 || SLOTS.get(activeSlot) == null) {
                     activeSlot = slot;
                     syncLegacyPulled(s);
                 }
-                try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
-                try { VsService.ensureActiveForeground(ctx); } catch (Throwable ignore) { }
+                notifyChanged = true;
                 Log.i(TAG, "created " + s.name + " displayId=" + s.displayId + " flags=0x" + Integer.toHexString(usedFlags));
-                return "{\"ok\":true,\"slot\":" + slot + ",\"name\":\"" + esc(s.name)
+                retJson = "{\"ok\":true,\"slot\":" + slot + ",\"name\":\"" + esc(s.name)
                         + "\",\"displayId\":" + s.displayId + ",\"width\":" + nw
                         + ",\"height\":" + nh + ",\"dpi\":" + ndpi
                         + ",\"flags\":" + usedFlags + "}";
@@ -517,6 +567,12 @@ final class VsScreen {
                 return "{\"ok\":false,\"error\":\"建屏失败: " + esc(String.valueOf(t)) + "\"}";
             }
         }
+        // IMPORTANT: never call VsService/FloatWin while holding VsScreen.LOCK (prevents AB-BA deadlock with ACTIVITY_LOCK)!
+        if (notifyChanged) {
+            try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
+            try { VsService.ensureActiveForeground(ctx); } catch (Throwable ignore) { }
+        }
+        return retJson;
     }
 
     private static VirtualDisplay createWithConfig(
@@ -576,11 +632,13 @@ final class VsScreen {
             // 3. 若任务仍在后台 display 0（visible=false），优先用 move-stack 无感迁入虚拟屏，不打扰主屏！
             if (locAfterPre != null && "0".equals(locAfterPre[1]) && !"1".equals(locAfterPre[2])) {
                 SuExec.run("/system/bin/am display move-stack " + locAfterPre[0] + " " + s.displayId, 5000L);
+                invalidateStackCache();
                 try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
                 String[] verifyLoc = findTaskDisplay(cleanPkg);
                 if (verifyLoc != null && String.valueOf(s.displayId).equals(verifyLoc[1])) {
                     s.lastPkg = cleanPkg;
                     s.launchedAt = SystemClock.uptimeMillis();
+                    s.lastActionAt = s.launchedAt;
                     s.seenOnVirtual = true;
                     s.wantFreshFrame = true;
                     return "{\"ok\":true,\"slot\":" + s.slot + ",\"package\":\"" + esc(cleanPkg)
@@ -594,11 +652,13 @@ final class VsScreen {
             // 4. 冷启动到目标虚拟屏（此时已确认用户不在物理真屏使用该应用）
             String cmd = "/system/bin/am start --display " + s.displayId + " -n " + comp;
             SuExec.Result sr = SuExec.run(cmd, 12000L);
+            invalidateStackCache();
             if (sr.timedOut || sr.code != 0 || sr.output.indexOf("Error") >= 0) {
                 return "{\"ok\":false,\"error\":\"启动失败: " + esc(sr.timedOut ? "timeout" : sr.output.trim()) + "\"}";
             }
             s.lastPkg = cleanPkg;
             s.launchedAt = SystemClock.uptimeMillis();
+            s.lastActionAt = s.launchedAt;
             s.seenOnVirtual = false;
             s.conflictRecovered = pre.recovered;
 
@@ -638,11 +698,11 @@ final class VsScreen {
         if (pkg == null || pkg.trim().isEmpty()) return null;
         String clean = pkg.trim();
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return null;
+            String stackOut = cachedStackList();
+            if (stackOut == null) return null;
             String root = null, disp = null;
             String[] fallbackMatch = null;
-            for (String line : sr.output.split("\n")) {
+            for (String line : stackOut.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     root = between(line, "RootTask id=", " ");
                     disp = between(line, "displayId=", " ");
@@ -698,9 +758,10 @@ final class VsScreen {
         }
 
         if (state == RealScreenPolicy.CONFLICT_USER_LEFT_RECLAIM) {
-            try { SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+            try { SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 5000L); invalidateStackCache(); } catch (Throwable ignore) { }
             s.seenOnVirtual = true;
             s.conflictRecovered = true;
+            s.lastActionAt = SystemClock.uptimeMillis();
             s.wantFreshFrame = true;
             try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
             String note = "检测到 " + pkg + " 此前在真屏且用户已离开/回到主页，已自动迁回虚拟屏(slot=" + s.slot + ")继续；页面可能已变化，请先确认界面";
@@ -746,9 +807,10 @@ final class VsScreen {
                     leftConfirmStreak++;
                     if (leftConfirmStreak < 2) continue; // 连续 2 次确认（~900ms）防应用内切页瞬间误回收
                     long waited = SystemClock.uptimeMillis() - t0;
-                    try { SuExec.run("/system/bin/am display move-stack " + curLoc[0] + " " + s.displayId, 5000L); } catch (Throwable ignore) { }
+                    try { SuExec.run("/system/bin/am display move-stack " + curLoc[0] + " " + s.displayId, 5000L); invalidateStackCache(); } catch (Throwable ignore) { }
                     s.seenOnVirtual = true;
                     s.conflictRecovered = true;
+                    s.lastActionAt = SystemClock.uptimeMillis();
                     s.wantFreshFrame = true;
                     try { Thread.sleep(450L); } catch (InterruptedException ignore) { }
                     String note = "检测到您此前在真屏使用了 " + pkg + "，礼让等待 " + String.format(java.util.Locale.US, "%.1fs", waited / 1000.0)
@@ -795,6 +857,7 @@ final class VsScreen {
                 return;
             }
             SuExec.run("/system/bin/am display move-stack " + loc[0] + " " + s.displayId, 4000L);
+            invalidateStackCache();
         } catch (Throwable ignore) { }
     }
 
@@ -815,6 +878,59 @@ final class VsScreen {
         return RealScreenPolicy.isProtectedSystemPkg(lineOrPkg);
     }
 
+    /** 将虚拟屏上的目标任务拉回物理主屏（displayId=0）交给用户亲自查看与操作；releaseSlot=true 时自动释放空虚屏并保留应用在前台。 */
+    static String pullToReal(Context ctx, int reqSlot, boolean releaseSlot) {
+        Slot s = getSlot(reqSlot);
+        if (s == null || s.displayId < 0) {
+            return "{\"ok\":false,\"error\":\"当前没有运行中的虚拟屏任务可拉到主屏幕\"}";
+        }
+        int fromDid = s.displayId;
+        int slotNo = s.slot;
+        String pkg = s.lastPkg == null ? "" : s.lastPkg;
+        String mv = moveTask(fromDid, 0);
+        boolean movedOk = mv != null && mv.contains("\"ok\":true");
+        if (!movedOk) {
+            return mv == null ? "{\"ok\":false,\"error\":\"拉到主屏幕失败\"}" : mv;
+        }
+        // Parse moved pkg if moveTask discovered a different top package on that display
+        try {
+            JSONObject mo = new JSONObject(mv);
+            String mp = mo.optString("pkg", "").trim();
+            if (!mp.isEmpty()) pkg = mp;
+        } catch (Throwable ignore) { }
+        // Briefly verify task landed on display 0 before releasing the virtual display
+        boolean onReal = false;
+        for (int i = 0; i < 4; i++) {
+            try { Thread.sleep(160L); } catch (InterruptedException ignore) { }
+            invalidateStackCache();
+            if (!pkg.isEmpty()) {
+                String[] loc = findTaskDisplay(pkg);
+                if (loc != null && "0".equals(loc[1])) { onReal = true; break; }
+            } else {
+                onReal = true;
+                break;
+            }
+        }
+        if (releaseSlot && onReal) {
+            // Release empty virtual display WITHOUT force-stopping the app so it stays open for the user on display 0
+            try { closeSlot(ctx, slotNo, false, Boolean.FALSE); } catch (Throwable ignore) { }
+        }
+        try {
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("slot", slotNo);
+            out.put("fromDisplayId", fromDid);
+            out.put("displayId", 0);
+            out.put("package", pkg);
+            out.put("onRealScreen", onReal);
+            out.put("slotReleased", releaseSlot && onReal);
+            out.put("note", "已将该页面拉到手机主屏幕（displayId=0），用户现在可直接查看与操作");
+            return out.toString();
+        } catch (Throwable t) {
+            return mv;
+        }
+    }
+
     /** 把 fromDisp 上的 top task 移到 toDisp（无黑闪，回虚屏优先搬回 pulledRoot，绝不误搬桌面）。 */
     static String moveTask(int fromDisp, int toDisp) {
         if (fromDisp < 0 || toDisp < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建\"}";
@@ -825,11 +941,11 @@ final class VsScreen {
                     return moveRootWithNoFlash(sTo.pulledRoot, sTo.pulledPkg == null ? "" : sTo.pulledPkg, 0, toDisp);
                 }
             }
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            String stackOut = cachedStackList();
             String root = null, disp = null;
             String chosenRoot = null, chosenLine = null;
-            if (!sr.timedOut && sr.output != null) {
-                for (String line : sr.output.split("\n")) {
+            if (stackOut != null) {
+                for (String line : stackOut.split("\n")) {
                     if (line.startsWith("RootTask id=")) {
                         root = between(line, "RootTask id=", " ");
                         disp = between(line, "displayId=", " ");
@@ -867,10 +983,10 @@ final class VsScreen {
         }
         if (dids.isEmpty()) return out;
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return out;
+            String stackOut = cachedStackList();
+            if (stackOut == null) return out;
             int disp = -1;
-            for (String line : sr.output.split("\n")) {
+            for (String line : stackOut.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     try { disp = Integer.parseInt(between(line, "displayId=", " ").trim()); } catch (Throwable e) { disp = -1; }
                     continue;
@@ -892,10 +1008,10 @@ final class VsScreen {
         List<String> out = new ArrayList<String>();
         if (targetDisp < 0) return out;
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return out;
+            String stackOut = cachedStackList();
+            if (stackOut == null) return out;
             String disp = null;
-            for (String line : sr.output.split("\n")) {
+            for (String line : stackOut.split("\n")) {
                 if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
                 if (disp != null && disp.equals(String.valueOf(targetDisp)) && line.contains("taskId=")) {
                     int i = line.indexOf(": ");
@@ -913,10 +1029,10 @@ final class VsScreen {
     static String moveTaskByPkg(String pkg, int toDisp) {
         if (pkg == null || pkg.isEmpty()) return "{\"ok\":false,\"error\":\"缺少 pkg\"}";
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
+            String stackOut = cachedStackList();
             String root = null, disp = null, chosen = null; int fromDisp = -1;
-            if (!sr.timedOut && sr.output != null) {
-                for (String line : sr.output.split("\n")) {
+            if (stackOut != null) {
+                for (String line : stackOut.split("\n")) {
                     if (line.startsWith("RootTask id=")) {
                         root = between(line, "RootTask id=", " "); disp = between(line, "displayId=", " ");
                     } else if (root != null && line.contains("taskId=") && line.contains(" " + pkg + "/")) {
@@ -939,6 +1055,7 @@ final class VsScreen {
      */
     private static String moveRootWithNoFlash(String chosenRoot, String pkg, int fromDisp, int toDisp) throws Exception {
         SuExec.run("/system/bin/am display move-stack " + chosenRoot + " " + toDisp, 6000L);
+        invalidateStackCache();
 
         Slot sFrom = getSlotByDisplayId(fromDisp);
         Slot sTo = getSlotByDisplayId(toDisp);
@@ -967,11 +1084,11 @@ final class VsScreen {
     /** 解析 displayId=0 当前最顶层的可见 resumed 包名（优先 visible=true，避免误把后台不可见任务当成前台）。 */
     static String topResumedPkgOnDisplay0() {
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return null;
+            String stackOut = cachedStackList();
+            if (stackOut == null) return null;
             String disp = null;
             String firstAny = null;
-            for (String line : sr.output.split("\n")) {
+            for (String line : stackOut.split("\n")) {
                 if (line.startsWith("RootTask id=")) { disp = between(line, "displayId=", " "); continue; }
                 if ("0".equals(disp) && line.contains("topActivity=")) {
                     String pkg = extractTopPkg(line);
@@ -1004,11 +1121,11 @@ final class VsScreen {
     /** 在 displayId=0 上查找指定包（或最顶层非系统用户应用）的 [rootTaskId, pkg]。 */
     static String[] findDisplay0Task(String preferPkg) {
         try {
-            SuExec.Result sr = SuExec.run("/system/bin/am stack list", 5000L);
-            if (sr.timedOut || sr.output == null) return null;
+            String stackOut = cachedStackList();
+            if (stackOut == null) return null;
             String root = null, disp = null;
             String firstUserRoot = null, firstUserPkg = null;
-            for (String line : sr.output.split("\n")) {
+            for (String line : stackOut.split("\n")) {
                 if (line.startsWith("RootTask id=")) {
                     root = between(line, "RootTask id=", " ");
                     disp = between(line, "displayId=", " ");
@@ -1048,6 +1165,7 @@ final class VsScreen {
                     String comp = it.getComponent().flattenToShortString();
                     SuExec.run("/system/bin/am start --display 0 -a android.intent.action.MAIN "
                             + "-c android.intent.category.LAUNCHER -n " + comp, 10000L);
+                    invalidateStackCache();
                     try { Thread.sleep(650L); } catch (InterruptedException ignore) { }
                 }
             }
@@ -1162,6 +1280,7 @@ final class VsScreen {
             }
             if (rootToMove == null || rootToMove.isEmpty()) return false;
             SuExec.run("/system/bin/am display move-stack " + rootToMove + " " + s.displayId, 5000L);
+            invalidateStackCache();
             synchronized (LOCK) {
                 s.pulled = false;
                 s.migratedToVirtual = true;
@@ -1205,6 +1324,24 @@ final class VsScreen {
 
     static String see(Context ctx) { return see(ctx, 0); }
 
+    private static File ensureVscreenTmpDir(Context ctx) {
+        // Prefer app-private cache (never world-readable / media-scanned); fallback to /tmp/vscreen only if cache unusable.
+        try {
+            File fallback = new File(ctx.getCacheDir(), "vscreen");
+            if ((fallback.isDirectory() || fallback.mkdirs()) && fallback.canWrite()) return fallback;
+        } catch (Throwable ignore) { }
+        try {
+            File ext = new File(KbStore.TMP_DIR, "vscreen");
+            if ((ext.isDirectory() || ext.mkdirs()) && ext.canWrite()) {
+                try { new File(ext, ".nomedia").createNewFile(); } catch (Throwable ignore) { }
+                return ext;
+            }
+        } catch (Throwable ignore) { }
+        File fallback = new File(ctx.getCacheDir(), "vscreen");
+        if (!fallback.exists()) fallback.mkdirs();
+        return fallback;
+    }
+
     static String see(Context ctx, int slot) {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
@@ -1213,12 +1350,11 @@ final class VsScreen {
         if (co.blocked) return co.errorJson;
         if (s.pulled) {
             try {
-                File dir = new File(ctx.getCacheDir(), "vscreen");
-                if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs failed");
-                pruneVscreenCache(dir, 24);
+                File dir = ensureVscreenTmpDir(ctx);
+                pruneVscreenCache(dir, 20);
                 File f = new File(dir, "main-" + SystemClock.uptimeMillis() + ".png");
                 SuExec.run("/system/bin/screencap -p " + SuExec.shQuote(f.getAbsolutePath())
-                        + " && chmod 644 " + SuExec.shQuote(f.getAbsolutePath()), 8000L);
+                        + " && chmod 600 " + SuExec.shQuote(f.getAbsolutePath()), 8000L);
                 return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath()) + "\",\"displayId\":0"
                         + ",\"mode\":\"real_screen\""
                         + ",\"screenW\":" + (s.width > 0 ? s.width : 1200) + ",\"screenH\":" + (s.height > 0 ? s.height : 2670)
@@ -1227,22 +1363,31 @@ final class VsScreen {
             } catch (Throwable ignore) { }
         }
         if (migratedNow || co.recovered) {
-            try { Thread.sleep(350L); } catch (InterruptedException ignore) { }
+            try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
         }
+        // True event-driven fresh-frame wait: if an action just ran, wait briefly for a frame newer than lastActionAt
         s.wantFreshFrame = true;
-        long deadline = SystemClock.uptimeMillis() + 3000L;
-        while ((s.latest == null || s.latest.isRecycled()) && SystemClock.uptimeMillis() < deadline) {
-            try { Thread.sleep(50L); } catch (InterruptedException ignored) { }
+        long actionTs = s.lastActionAt;
+        long startWait = SystemClock.uptimeMillis();
+        long nullDeadline = startWait + 3000L;
+        while ((s.latest == null || s.latest.isRecycled()) && SystemClock.uptimeMillis() < nullDeadline) {
+            try { Thread.sleep(40L); } catch (InterruptedException ignored) { }
+        }
+        if (actionTs > 0L && s.latestAt <= actionTs && (startWait - actionTs) < 1200L) {
+            long freshDeadline = Math.min(actionTs + 1100L, startWait + 900L);
+            while (s.latestAt <= actionTs && SystemClock.uptimeMillis() < freshDeadline) {
+                try { Thread.sleep(35L); } catch (InterruptedException ignored) { }
+            }
         }
         Bitmap bmp = s.latest;
         if (bmp == null || bmp.isRecycled()) return "{\"ok\":false,\"error\":\"暂无画面\",\"slot\":" + s.slot + ",\"displayId\":" + s.displayId + "}";
         try {
-            File dir = new File(ctx.getCacheDir(), "vscreen");
-            if (!dir.exists() && !dir.mkdirs()) throw new IOException("mkdirs failed");
-            pruneVscreenCache(dir, 24);
-            File f = new File(dir, "vs-s" + s.slot + "-" + SystemClock.uptimeMillis() + ".png");
+            File dir = ensureVscreenTmpDir(ctx);
+            pruneVscreenCache(dir, 48);
+            // Write JPEG q82 directly (~40-60ms vs ~250-350ms for lossless full-res PNG)
+            File f = new File(dir, "vs-s" + s.slot + "-" + SystemClock.uptimeMillis() + ".jpg");
             FileOutputStream fos = new FileOutputStream(f);
-            bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
+            bmp.compress(Bitmap.CompressFormat.JPEG, 82, fos);
             fos.close();
             boolean blank = isLikelyBlankFrame(bmp);
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"path\":\"" + esc(f.getAbsolutePath())
@@ -1273,28 +1418,28 @@ final class VsScreen {
         } catch (Throwable ignore) { }
     }
 
+    static boolean isLikelyBlankGrid(int[] samples, int refColor) {
+        return RealScreenPolicy.isLikelyBlankGrid(samples, refColor);
+    }
+
     private static boolean isLikelyBlankFrame(Bitmap bmp) {
         try {
             if (bmp == null || bmp.isRecycled()) return true;
             int w = bmp.getWidth(), h = bmp.getHeight();
             if (w < 16 || h < 16) return true;
+            // Sample dense 12x18 grid (focusing on real UI density including upper WebView bars)
+            int cols = 12, rows = 18;
+            int[] samples = new int[cols * rows];
+            int idx = 0;
             int first = bmp.getPixel(w / 2, h / 2);
-            int diff = 0;
-            for (int yi = 1; yi <= 8; yi++) {
-                int y = (h * yi) / 9;
-                for (int xi = 1; xi <= 6; xi++) {
-                    int x = (w * xi) / 7;
-                    int px = bmp.getPixel(x, y);
-                    int dr = Math.abs(((px >> 16) & 0xFF) - ((first >> 16) & 0xFF));
-                    int dg = Math.abs(((px >> 8) & 0xFF) - ((first >> 8) & 0xFF));
-                    int db = Math.abs((px & 0xFF) - (first & 0xFF));
-                    if (dr + dg + db > 18) {
-                        diff++;
-                        if (diff >= 3) return false;
-                    }
+            for (int yi = 1; yi <= rows; yi++) {
+                int y = (h * yi) / (rows + 1);
+                for (int xi = 1; xi <= cols; xi++) {
+                    int x = (w * xi) / (cols + 1);
+                    samples[idx++] = bmp.getPixel(x, y);
                 }
             }
-            return true;
+            return isLikelyBlankGrid(samples, first);
         } catch (Throwable ignore) {
             return false;
         }
@@ -1303,13 +1448,21 @@ final class VsScreen {
     static String input(String action, String... args) { return inputSlot(0, action, args); }
 
     static String inputSlot(int slot, String action, String... args) {
+        return inputSlot(slot, false, action, args);
+    }
+
+    static String inputSlot(int slot, boolean skipChecks, String action, String... args) {
         Slot s = getSlot(slot);
         if (s == null || s.displayId < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建，请先 /create 或 vs_attach_real\"}";
-        boolean migratedNow = ensureSlotDisplaySynced(s.slot);
-        ConflictOutcome co = resolveVirtualConflict(null, s.slot, 25000);
-        if (co.blocked) return co.errorJson;
-        if (migratedNow || co.recovered) {
-            try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
+        boolean migratedNow = false;
+        ConflictOutcome co = null;
+        if (!skipChecks) {
+            migratedNow = ensureSlotDisplaySynced(s.slot);
+            co = resolveVirtualConflict(null, s.slot, 25000);
+            if (co.blocked) return co.errorJson;
+            if (migratedNow || co.recovered) {
+                try { Thread.sleep(250L); } catch (InterruptedException ignore) { }
+            }
         }
         int targetDisp = s.activeDisplay();
         StringBuilder sb = new StringBuilder("/system/bin/input -d ").append(targetDisp).append(' ').append(action);
@@ -1320,9 +1473,11 @@ final class VsScreen {
             if (sr.timedOut || sr.code != 0) {
                 return "{\"ok\":false,\"error\":\"注入失败: " + (sr.timedOut ? "timeout" : ("exit=" + sr.code + " " + esc(sr.output.trim()))) + "\"}";
             }
+            s.lastActionAt = SystemClock.uptimeMillis();
+            s.wantFreshFrame = true;
             return "{\"ok\":true,\"slot\":" + s.slot + ",\"displayId\":" + targetDisp
                     + (migratedNow ? ",\"migratedToVirtual\":true" : "")
-                    + (co.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + co.waitedMs
+                    + (co != null && co.recovered ? (",\"conflictRecovered\":true,\"conflictWaitedMs\":" + co.waitedMs
                     + ",\"conflictNote\":\"" + esc(co.note) + "\"") : "") + "}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"注入异常: " + esc(String.valueOf(t)) + "\"}";
@@ -1440,6 +1595,9 @@ final class VsScreen {
         boolean killApp = RealScreenPolicy.resolveKillAppOnClose(killAppOverride, defaultKill);
         List<String> killedPkgs = new ArrayList<String>();
         List<String> keptPkgs = new ArrayList<String>();
+        String resultJson;
+        boolean hideFloat = false;
+        boolean notifySlot = false;
         synchronized (LOCK) {
             if (all) {
                 List<Integer> keys = new ArrayList<Integer>(SLOTS.keySet());
@@ -1447,42 +1605,37 @@ final class VsScreen {
                     closeSlotInternal(k.intValue(), killApp, killedPkgs, keptPkgs);
                 }
                 syncLegacyPulled(null);
-                try {
-                    if (!FloatWin.hasAttention()) {
-                        FloatWin.force(false);
-                        FloatWin.hide();
-                    }
-                } catch (Throwable ignore) { }
-                try { VsService.notifyActivity(); } catch (Throwable ignore) { }
-                return buildCloseJson(-1, true, killApp, killedPkgs, keptPkgs, 0, activeSlotId());
-            }
-            Slot target = getSlot(reqSlot);
-            if (target == null) {
-                try {
-                    if (!FloatWin.hasAttention()) {
-                        FloatWin.force(false);
-                        FloatWin.hide();
-                    }
-                } catch (Throwable ignore) { }
-                return buildCloseJson(-1, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
-            }
-            int closedId = target.slot;
-            closeSlotInternal(closedId, killApp, killedPkgs, keptPkgs);
-            Slot next = currentSlot();
-            syncLegacyPulled(next);
-            if (next == null) {
-                try {
-                    if (!FloatWin.hasAttention()) {
-                        FloatWin.force(false);
-                        FloatWin.hide();
-                    }
-                } catch (Throwable ignore) { }
+                hideFloat = true;
+                resultJson = buildCloseJson(-1, true, killApp, killedPkgs, keptPkgs, 0, activeSlotId());
             } else {
-                try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
+                Slot target = getSlot(reqSlot);
+                if (target == null) {
+                    hideFloat = SLOTS.isEmpty();
+                    resultJson = buildCloseJson(-1, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
+                } else {
+                    int closedId = target.slot;
+                    closeSlotInternal(closedId, killApp, killedPkgs, keptPkgs);
+                    Slot next = currentSlot();
+                    syncLegacyPulled(next);
+                    if (next == null) hideFloat = true;
+                    else notifySlot = true;
+                    resultJson = buildCloseJson(closedId, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
+                }
             }
-            try { VsService.notifyActivity(); } catch (Throwable ignore) { }
-            return buildCloseJson(closedId, false, killApp, killedPkgs, keptPkgs, SLOTS.size(), activeSlotId());
         }
+        // IMPORTANT: notify FloatWin / VsService outside VsScreen.LOCK to avoid lock inversion!
+        if (hideFloat) {
+            try {
+                if (!FloatWin.hasAttention()) {
+                    FloatWin.force(false);
+                    FloatWin.hide();
+                }
+            } catch (Throwable ignore) { }
+        } else if (notifySlot) {
+            try { FloatWin.notifySlotChanged(); } catch (Throwable ignore) { }
+        }
+        try { VsService.notifyActivity(); } catch (Throwable ignore) { }
+        return resultJson;
     }
 
     private static String buildCloseJson(int closedSlot, boolean closedAll, boolean killApp,
@@ -1516,6 +1669,7 @@ final class VsScreen {
         Slot s = SLOTS.remove(slot);
         if (s == null) return;
         s.closed = true;
+        invalidateStackCache();
 
         // Collect candidate app packages before releasing the virtual display
         java.util.LinkedHashSet<String> pkgs = new java.util.LinkedHashSet<String>();

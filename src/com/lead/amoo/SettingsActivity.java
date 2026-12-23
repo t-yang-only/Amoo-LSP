@@ -147,6 +147,7 @@ public class SettingsActivity extends Activity {
         buildAuditDashboardCard(root);
         buildAiReviewCard(root, cfg);
         buildContextCard(root, cfg);
+        buildKbCard(root, cfg);
         buildMediaAndSearchCard(root, cfg);
         buildAuditCard(root, cfg);
         buildThirdPartyCard(root, cfg);
@@ -486,6 +487,63 @@ public class SettingsActivity extends Activity {
         root.addView(card);
     }
 
+    // ---------------------------------------------------------------- Card 1c: Knowledge Base & Persona
+
+    private void buildKbCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        TextView badge = UiStyle.pillBadge(this, "人格 · 技能 · 记忆", UiStyle.SUCCESS, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD);
+        addSectionHeader(card, "知识库与人格记忆", badge);
+
+        addField(card, "知识库根目录路径", Store.K_KB_ROOT, "/storage/emulated/0/LLM", 0, false);
+        addDivider(card, 10);
+        addSwitchRow(card, "对话开始自动注入规范与人格",
+                "官方 auto 与第三方模型新对话均自动读取 RULES.md、人格/情绪状态与 skills/INDEX.md",
+                Store.K_KB_AUTO_INJECT, true, null);
+        addNote(card, "临时文件（截图/生图/草稿）统一存放在 /storage/emulated/0/tmp/，并在知识库 tmp/README.md 备案。");
+
+        TextView initBtn = new TextView(this);
+        initBtn.setText("初始化 / 补全目录与规范文件");
+        initBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        initBtn.setTypeface(UiStyle.medium());
+        initBtn.setTextColor(UiStyle.ACCENT_TEXT);
+        initBtn.setGravity(Gravity.CENTER);
+        initBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        initBtn.setBackground(UiStyle.rippleRounded(this, UiStyle.ACCENT_SOFT, 14, UiStyle.ACCENT_STROKE, 1f, UiStyle.RIPPLE_ACCENT));
+        initBtn.setClickable(true);
+        UiStyle.applyPressScale(initBtn);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        blp.topMargin = dp(12);
+        initBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        final String res = KbStore.ensureScaffold(SettingsActivity.this);
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    JSONObject jo = new JSONObject(res);
+                                    if (jo.optBoolean("ok", false)) {
+                                        Toast.makeText(SettingsActivity.this,
+                                                "知识库已就绪（新建 " + jo.optInt("created_files", 0) + " 个模板文件）\n"
+                                                        + jo.optString("kb_root", ""),
+                                                Toast.LENGTH_LONG).show();
+                                    } else {
+                                        Toast.makeText(SettingsActivity.this,
+                                                "初始化失败：" + jo.optString("error", res), Toast.LENGTH_LONG).show();
+                                    }
+                                } catch (Throwable ignore) {
+                                    Toast.makeText(SettingsActivity.this, res, Toast.LENGTH_LONG).show();
+                                }
+                            }
+                        });
+                    }
+                }, "amoo-kb-init").start();
+            }
+        });
+        card.addView(initBtn, blp);
+        root.addView(card);
+    }
+
     // ---------------------------------------------------------------- Card 2: Image & Search
 
     private void buildMediaAndSearchCard(LinearLayout root, JSONObject cfg) {
@@ -693,6 +751,9 @@ public class SettingsActivity extends Activity {
         addSwitchRow(labBody, "虚拟屏本机控制面", "单包内置无障碍守护 + 零轮询省电待机，开机/打开 Amoo 自动就绪（仅运行虚屏时显示通知）",
                 Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { VsServer.install(getApplicationContext()); refreshStatus(); } });
         addDivider(labBody, 2);
+        addSwitchRow(labBody, "高权限命令行（Root + Termux 工具链）", "默认开启：sys_cmd 与 net_capture 直跑 Root 与 Termux 工具链（仍硬拦破坏分区/刷机并保留完整审计），无需视觉打开 Termux",
+                Store.K_ROOT_CMD, true, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addDivider(labBody, 2);
         addSwitchRow(labBody, "关闭虚拟屏时杀掉应用进程", "关=仅关闭虚拟屏与悬浮标并保留应用进程；开=同步 force-stop 结束应用",
                 Store.K_CLOSE_KILL_APP, false, new Runnable() { @Override public void run() { refreshStatus(); } });
         addDivider(labBody, 2);
@@ -843,10 +904,8 @@ public class SettingsActivity extends Activity {
 
             boolean routeOn = Store.bool(c, Store.K_CHAT_ROUTE, false);
             boolean usingCustomModel = routeOn && !"auto".equals(m);
-            boolean imgOn = Store.bool(c, Store.K_USE_CUSTOM_IMAGE, true)
-                    && !Store.str(c, Store.K_IMAGE_KEY, "").trim().isEmpty();
-            boolean searchOn = Store.bool(c, Store.K_USE_CUSTOM_SEARCH, true)
-                    && !Store.str(c, Store.K_SEARCH_KEY, "").trim().isEmpty();
+            boolean imgOn = Store.isCustomImageReady(c);
+            boolean searchOn = Store.isCustomSearchReady(c);
 
             setStatusChip(statusRouteDot, usingCustomModel ? "● 第三方模型" : "● 官方 auto",
                     usingCustomModel ? UiStyle.SUCCESS : UiStyle.ACCENT_TEXT);
@@ -888,6 +947,7 @@ public class SettingsActivity extends Activity {
 
             int labActive = 0;
             if (Store.bool(c, Store.K_VS_SERVER, false)) labActive++;
+            if (Store.bool(c, Store.K_ROOT_CMD, true)) labActive++;
             if (Store.bool(c, Store.K_NET_PROBE, false)) labActive++;
             if (Store.bool(c, Store.K_VD_LAB, false)) labActive++;
             if (labCountBadge != null) {

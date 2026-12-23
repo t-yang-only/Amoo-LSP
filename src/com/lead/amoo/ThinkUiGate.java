@@ -47,6 +47,7 @@ final class ThinkUiGate {
     private static Method mP2Id;
     private static Method mP2Parts;
     private static Method mP2Status;
+    private static Method mP2SessionId;
     private static Method mL2Type;
     private static Method mL2Thinking;
     private static Method mL2ContentObj;
@@ -67,6 +68,14 @@ final class ThinkUiGate {
             new LinkedHashMap<String, Boolean>(64, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
                     return size() > 64;
+                }
+            });
+
+    /** 去重已捕获的官方 auto 完成回复（避免 RecyclerView 复用重复上报）。 */
+    private static final Map<String, Boolean> CAPTURED_OFFICIAL = Collections.synchronizedMap(
+            new LinkedHashMap<String, Boolean>(128, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 128;
                 }
             });
 
@@ -92,6 +101,7 @@ final class ThinkUiGate {
             mP2Id = method(p2Cls, "n");
             mP2Parts = method(p2Cls, "m");
             mP2Status = method(p2Cls, "y");
+            try { mP2SessionId = method(p2Cls, "w"); } catch (Throwable ignore) { }
             mMccX0 = method(mccCls, "X0");
             mMccR1 = method(mccCls, "r1", p2Cls);
             mMccS0 = method(mccCls, "S0", p2Cls);
@@ -141,6 +151,99 @@ final class ThinkUiGate {
         } catch (Throwable ignore) { }
     }
 
+    private static volatile boolean sOrderLogged;
+
+    /**
+     * 确保「正在处理中 Ns」(loadingView) 始终显示在「思考过程 ›」(clDeepThinkResult) 上方。
+     * 兼容 LinearLayout（调整子视图顺序）与 ConstraintLayout（交换纵向约束）。
+     */
+    private static void ensureLoadingAboveThinking(View loading, View clDeep) {
+        if (loading == null || clDeep == null) return;
+        try {
+            if (!(loading.getParent() instanceof ViewGroup) || loading.getParent() != clDeep.getParent()) {
+                if (!sOrderLogged) {
+                    sOrderLogged = true;
+                    XposedBridge.log("AmooThinkUi: layout diff parents load="
+                            + (loading.getParent() == null ? "null" : loading.getParent().getClass().getName())
+                            + " deep="
+                            + (clDeep.getParent() == null ? "null" : clDeep.getParent().getClass().getName()));
+                }
+                return;
+            }
+            ViewGroup parent = (ViewGroup) loading.getParent();
+            int loadIdx = parent.indexOfChild(loading);
+            int deepIdx = parent.indexOfChild(clDeep);
+            if (loadIdx < 0 || deepIdx < 0) return;
+
+            if (!sOrderLogged) {
+                sOrderLogged = true;
+                XposedBridge.log("AmooThinkUi: layout parent=" + parent.getClass().getName()
+                        + " loadIdx=" + loadIdx + " deepIdx=" + deepIdx);
+            }
+
+            String pName = parent.getClass().getName();
+            if (parent instanceof android.widget.LinearLayout) {
+                if (loadIdx > deepIdx) {
+                    parent.removeView(loading);
+                    parent.addView(loading, deepIdx);
+                    parent.requestLayout();
+                }
+                return;
+            }
+
+            if (pName.contains("ConstraintLayout")) {
+                ViewGroup.LayoutParams lLp = loading.getLayoutParams();
+                ViewGroup.LayoutParams dLp = clDeep.getLayoutParams();
+                if (lLp == null || dLp == null) return;
+                Field fTopToTop = lLp.getClass().getField("topToTop");
+                Field fTopToBottom = lLp.getClass().getField("topToBottom");
+                Field fBottomToTop = lLp.getClass().getField("bottomToTop");
+                Field fBottomToBottom = lLp.getClass().getField("bottomToBottom");
+                int loadId = loading.getId();
+                int deepId = clDeep.getId();
+                if (loadId <= 0 || deepId <= 0) return;
+                int lTopToBottom = fTopToBottom.getInt(lLp);
+                int dTopToBottom = fTopToBottom.getInt(dLp);
+                // If loading is currently anchored below clDeep, swap so loading anchors above clDeep
+                if (lTopToBottom == deepId || (dTopToBottom != loadId && loadIdx > deepIdx)) {
+                    int oldDeepTopToTop = fTopToTop.getInt(dLp);
+                    int oldDeepTopToBottom = fTopToBottom.getInt(dLp);
+                    fTopToTop.setInt(lLp, oldDeepTopToTop);
+                    fTopToBottom.setInt(lLp, oldDeepTopToBottom);
+                    fBottomToTop.setInt(lLp, -1);
+                    fBottomToBottom.setInt(lLp, -1);
+
+                    fTopToTop.setInt(dLp, -1);
+                    fTopToBottom.setInt(dLp, loadId);
+                    // Redirect any sibling anchored below loadingView to anchor below clDeepThinkResult instead
+                    int cc = parent.getChildCount();
+                    for (int i = 0; i < cc; i++) {
+                        View ch = parent.getChildAt(i);
+                        if (ch == null || ch == loading || ch == clDeep) continue;
+                        ViewGroup.LayoutParams cLp = ch.getLayoutParams();
+                        if (cLp == null) continue;
+                        if (fTopToBottom.getInt(cLp) == loadId) {
+                            fTopToBottom.setInt(cLp, deepId);
+                            ch.setLayoutParams(cLp);
+                        }
+                    }
+                    loading.setLayoutParams(lLp);
+                    clDeep.setLayoutParams(dLp);
+                    parent.requestLayout();
+                }
+                return;
+            }
+
+            if (loadIdx > deepIdx) {
+                parent.removeView(loading);
+                parent.addView(loading, deepIdx);
+                parent.requestLayout();
+            }
+        } catch (Throwable t) {
+            Hook.log("ThinkUiGate.ensureLoadingAboveThinking", t);
+        }
+    }
+
     private static void replaceDeepThinkIcon(View clDeepThink) {
         if (clDeepThink == null) return;
         Context ctx = clDeepThink.getContext();
@@ -169,7 +272,9 @@ final class ThinkUiGate {
                 @Override protected void afterHookedMethod(MethodHookParam p) {
                     try {
                         View cl = (View) fClDeepThink.get(p.thisObject);
+                        View loading = (View) fLoadingView.get(p.thisObject);
                         replaceDeepThinkIcon(cl);
+                        ensureLoadingAboveThinking(loading, cl);
                         TextView tv = (TextView) fTvDeepThink.get(p.thisObject);
                         if (tv != null) {
                             tv.setTextColor(0xB3FFFFFF);
@@ -395,6 +500,7 @@ final class ThinkUiGate {
     }
 
     private static void syncThinkingUi(Object vh, Object p2) throws Throwable {
+        captureOfficialAssistantReply(p2);
         View clDeep = (View) fClDeepThink.get(vh);
         TextView tvDeep = (TextView) fTvDeepThink.get(vh);
         ImageView ivExp = (ImageView) fIvExpand.get(vh);
@@ -403,6 +509,7 @@ final class ThinkUiGate {
         if (clDeep == null || tvDeep == null) return;
 
         replaceDeepThinkIcon(clDeep);
+        ensureLoadingAboveThinking(loading, clDeep);
         ensureResources(clDeep.getContext());
 
         boolean hasCotFold = mcc != null && Boolean.TRUE.equals(mMccX0.invoke(mcc));
@@ -572,6 +679,63 @@ final class ThinkUiGate {
         } catch (Throwable t) {
             Hook.log("ThinkUiGate.hookZ1", t);
         }
+    }
+
+    private static void captureOfficialAssistantReply(Object p2) {
+        try {
+            if (p2 == null || mP2Id == null || mP2Status == null || mP2Parts == null) return;
+            String status = String.valueOf(mP2Status.invoke(p2));
+            if (!"COMPLETED".equals(status)) return;
+            String msgId = String.valueOf(mP2Id.invoke(p2));
+            if (msgId == null || msgId.isEmpty() || msgId.startsWith("msg-relay-")) return;
+            if (Boolean.TRUE.equals(CAPTURED_OFFICIAL.get(msgId))) return;
+            Object raw = mP2Parts.invoke(p2);
+            if (!(raw instanceof List)) return;
+            List<?> parts = (List<?>) raw;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < parts.size(); i++) {
+                Object part = parts.get(i);
+                if (part == null) continue;
+                if (mL2Type == null) {
+                    Class<?> l2Cls = part.getClass();
+                    mL2Type = method(l2Cls, "g");
+                    mL2Thinking = method(l2Cls, "d");
+                    mL2ContentObj = method(l2Cls, "c");
+                }
+                if (!"TEXT".equals(String.valueOf(mL2Type.invoke(part)))) continue;
+                Object cObj = mL2ContentObj.invoke(part);
+                if (cObj == null) continue;
+                try {
+                    Method hm = cObj.getClass().getMethod("h");
+                    Object txt = hm.invoke(cObj);
+                    if (txt instanceof String && !((String) txt).trim().isEmpty()) {
+                        if (sb.length() > 0) sb.append('\n');
+                        sb.append(((String) txt).trim());
+                    }
+                } catch (Throwable ignore) { }
+            }
+            String full = sb.toString().trim();
+            if (full.isEmpty()) return;
+            // Strict session binding: never let a history RecyclerView re-bind write into whichever
+            // official session happened to be active most recently.
+            String cid = "";
+            try {
+                if (mP2SessionId != null) {
+                    Object sid = mP2SessionId.invoke(p2);
+                    if (sid instanceof String) cid = ((String) sid).trim();
+                }
+            } catch (Throwable ignore) { }
+            if (cid.isEmpty() || "cv-relay".equals(cid)) return;
+            CAPTURED_OFFICIAL.put(msgId, Boolean.TRUE);
+            if (full.length() > 6000) full = full.substring(0, 6000) + "…";
+            org.json.JSONObject rec = new org.json.JSONObject();
+            rec.put("cid", cid);
+            rec.put("role", "assistant");
+            rec.put("route", "official_auto");
+            rec.put("msg_id", msgId);
+            rec.put("text", full);
+            VsBridge.postAsync(Hook.app(), "/vs/history/record", rec.toString());
+        } catch (Throwable ignore) { }
     }
 
     private static final class PartStats {

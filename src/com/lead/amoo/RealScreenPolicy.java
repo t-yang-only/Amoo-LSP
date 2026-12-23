@@ -113,4 +113,24 @@ final class RealScreenPolicy {
     static boolean shouldSuppressAutoYank(long elapsedSinceLaunchMs, String targetPkg, String topDisplay0Pkg) {
         return shouldSuppressAutoYank(false, false, targetPkg, topDisplay0Pkg);
     }
+
+    /** Pure static blank-frame classifier: distinguishes truly blank screens from white-bg WebViews with content at top/left. */
+    static boolean isLikelyBlankGrid(int[] samples, int refColor) {
+        if (samples == null || samples.length == 0) return true;
+        int rr = (refColor >> 16) & 0xFF;
+        int rg = (refColor >> 8) & 0xFF;
+        int rb = refColor & 0xFF;
+        int diff = 0;
+        for (int i = 0; i < samples.length; i++) {
+            int px = samples[i];
+            int dr = Math.abs(((px >> 16) & 0xFF) - rr);
+            int dg = Math.abs(((px >> 8) & 0xFF) - rg);
+            int db = Math.abs((px & 0xFF) - rb);
+            if (dr + dg + db > 18) {
+                diff++;
+                if (diff >= 5) return false;
+            }
+        }
+        return true;
+    }
 }

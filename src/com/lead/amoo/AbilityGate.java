@@ -31,6 +31,8 @@ public final class AbilityGate {
         return name.startsWith("fs_")
                 || name.startsWith("kb_")
                 || name.startsWith("vs_")
+                || name.startsWith("net_")
+                || name.startsWith("shop_")
                 || "sys_cmd".equals(name)
                 || "ask_user".equals(name);
     }
