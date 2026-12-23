@@ -654,7 +654,7 @@ public final class V03CoreHarness {
         check("harness_parallel_safe_tools",
                 ChatRelay.isParallelSafeTool("kb_read", "{\"path\":\"a\"}")
                 && ChatRelay.isParallelSafeTool("fs_list", "{}")
-                && ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"start\"}")
+                && !ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"start\"}")
                 && ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"status\"}")
                 && !ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"capture\"}")
                 && !ChatRelay.isParallelSafeTool("vs_tap", "{\"fx\":0.5,\"fy\":0.5}")

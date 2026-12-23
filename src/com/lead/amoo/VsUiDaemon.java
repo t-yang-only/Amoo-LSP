@@ -91,7 +91,8 @@ public final class VsUiDaemon {
     }
 
     private boolean authorized(Map<String, String> q) {
-        if (authToken == null || authToken.isEmpty()) return true; // legacy daemon without --token keeps old behaviour
+        // fail-closed: a daemon started without a token refuses every privileged endpoint
+        if (authToken == null || authToken.isEmpty()) return false;
         String got = q.get("tok");
         if (got == null) got = "";
         try {

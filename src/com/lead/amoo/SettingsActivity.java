@@ -751,8 +751,8 @@ public class SettingsActivity extends Activity {
         addSwitchRow(labBody, "虚拟屏本机控制面", "单包内置无障碍守护 + 零轮询省电待机，开机/打开 Amoo 自动就绪（仅运行虚屏时显示通知）",
                 Store.K_VS_SERVER, false, new Runnable() { @Override public void run() { VsServer.install(getApplicationContext()); refreshStatus(); } });
         addDivider(labBody, 2);
-        addSwitchRow(labBody, "高权限命令行（Root + Termux 工具链）", "默认开启：sys_cmd 与 net_capture 直跑 Root 与 Termux 工具链（仍硬拦破坏分区/刷机并保留完整审计），无需视觉打开 Termux",
-                Store.K_ROOT_CMD, true, new Runnable() { @Override public void run() { refreshStatus(); } });
+        addSwitchRow(labBody, "高权限命令行（Root + Termux 工具链）", "默认关闭：开启后 sys_cmd / net_capture 才直跑 Root 与 Termux 工具链（仍硬拦破坏分区/刷机并保留完整审计）；关闭时走非 Root 沙箱",
+                Store.K_ROOT_CMD, false, new Runnable() { @Override public void run() { refreshStatus(); } });
         addDivider(labBody, 2);
         addSwitchRow(labBody, "关闭虚拟屏时杀掉应用进程", "关=仅关闭虚拟屏与悬浮标并保留应用进程；开=同步 force-stop 结束应用",
                 Store.K_CLOSE_KILL_APP, false, new Runnable() { @Override public void run() { refreshStatus(); } });
@@ -947,7 +947,7 @@ public class SettingsActivity extends Activity {
 
             int labActive = 0;
             if (Store.bool(c, Store.K_VS_SERVER, false)) labActive++;
-            if (Store.bool(c, Store.K_ROOT_CMD, true)) labActive++;
+            if (Store.bool(c, Store.K_ROOT_CMD, false)) labActive++;
             if (Store.bool(c, Store.K_NET_PROBE, false)) labActive++;
             if (Store.bool(c, Store.K_VD_LAB, false)) labActive++;
             if (labCountBadge != null) {

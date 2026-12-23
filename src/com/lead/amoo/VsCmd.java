@@ -210,6 +210,8 @@ final class VsCmd {
                         && matched != null && matched.clickable && matched.score >= 60
                         && (!t.isEmpty() || !d.isEmpty())
                         && !isRiskyRetryTarget(t, d)
+                        && !isRiskyRetryTarget(matched.text, matched.desc)
+                        && !isSwitchLikeControl(matched.cls)
                         && !beforeFp.isEmpty() && !"empty".equals(beforeFp)) {
                     try {
                         Thread.sleep(320L);
@@ -281,6 +283,14 @@ final class VsCmd {
             "发送", "拨号", "拨打", "登录", "注册", "提交订单", "立即购买", "去支付", "授权", "允许",
             "submit", "confirm", "pay", "buy", "delete", "send", "login", "allow", "accept"
     };
+
+    /** Switch/CheckBox/Toggle 等开关类控件点击会改变状态，自动补点会切回原状态，一律不重试。 */
+    static boolean isSwitchLikeControl(String cls) {
+        if (cls == null) return false;
+        String c = cls.toLowerCase(Locale.US);
+        return c.contains("switch") || c.contains("checkbox") || c.contains("toggle") || c.contains("radiobutton")
+                || c.contains("compoundbutton");
+    }
 
     /** 提交/支付/开关类目标不做自动补点，避免重复触发。 */
     static boolean isRiskyRetryTarget(String text, String desc) {

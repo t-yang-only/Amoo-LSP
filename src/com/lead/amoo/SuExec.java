@@ -190,6 +190,10 @@ final class SuExec {
                 }
                 resetShellLocked();
                 return new Result(-1, out.toString(), true, trunc);
+            } catch (InterruptedException ie) {
+                resetShellLocked();
+                Thread.currentThread().interrupt();
+                throw ie;
             } catch (Throwable t) {
                 resetShellLocked();
                 return runWithStdin(cmd, null, timeoutMs, maxBytes);

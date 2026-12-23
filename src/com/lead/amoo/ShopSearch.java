@@ -161,38 +161,54 @@ final class ShopSearch {
             String mode = resolveImageSearchMode(a.optString("mode", ""), query, !imgPath.isEmpty());
 
         // 确保虚拟屏存在并完成前台冲突礼让检查（不抢占全局 activeSlot）
+            boolean ownedBefore = VsScreen.getSlot(slot) != null;
             String createRes = VsScreen.createSlot(ctx, slot, false, 0, 0, 0, false);
             int effSlot = slot;
             try { effSlot = new JSONObject(createRes).optInt("slot", slot); } catch (Throwable ignore) { }
+            boolean createdByMe = !ownedBefore;
             VsScreen.Slot s = VsScreen.getSlot(effSlot);
             if (s == null || s.displayId < 0) {
+                if (createdByMe) { try { VsScreen.closeSlot(ctx, effSlot, false, Boolean.FALSE); } catch (Throwable ignore) { } }
                 return "{\"ok\":false,\"error\":\"创建虚拟屏失败: " + VsScreen.esc(createRes) + "\"}";
             }
             VsScreen.ConflictOutcome pre = VsScreen.resolveVirtualConflictForPkg(ctx, s, pkg, 25000);
-            if (pre.blocked) return pre.errorJson;
+            if (pre.blocked) {
+                if (createdByMe) { try { VsScreen.closeSlot(ctx, effSlot, false, Boolean.FALSE); } catch (Throwable ignore) { } }
+                return pre.errorJson;
+            }
 
+            String result;
             if ("image".equals(mode)) {
                 if (imgPath.isEmpty()) {
-                    if (!query.isEmpty()) return runTextSearch(ctx, s, platform, pkg, label, query);
-                    return "{\"ok\":false,\"platform\":\"" + platform + "\",\"package\":\"" + pkg
+                    if (!query.isEmpty()) result = runTextSearch(ctx, s, platform, pkg, label, query);
+                    else result = "{\"ok\":false,\"platform\":\"" + platform + "\",\"package\":\"" + pkg
                             + "\",\"error\":\"未找到可用于搜同款的图片（请先随消息上传图片，或传入 image_path）；若只需按名称搜商品请传 query 参数。\"}";
-                }
-                if (!isDirectImageSearchReliable(platform) && !query.isEmpty()) {
+                } else if (!isDirectImageSearchReliable(platform) && !query.isEmpty()) {
                     String res = runTextSearch(ctx, s, platform, pkg, label, query);
                     try {
                         JSONObject jo = new JSONObject(res);
                         jo.put("image_fallback_to_text", true);
                         jo.put("image_fallback_reason", label + " 后台以图搜款入口在 Android 16 虚屏不可用，已改用视觉识别关键词直搜");
-                        return jo.toString();
-                    } catch (Throwable ignore) { return res; }
+                        result = jo.toString();
+                    } catch (Throwable ignore) { result = res; }
+                } else {
+                    result = runImageSearch(ctx, s, platform, pkg, label, imgPath, query);
                 }
-                return runImageSearch(ctx, s, platform, pkg, label, imgPath, query);
-            }
-            if (query.isEmpty()) {
-                return "{\"ok\":false,\"platform\":\"" + platform + "\",\"package\":\"" + pkg
+            } else if (query.isEmpty()) {
+                result = "{\"ok\":false,\"platform\":\"" + platform + "\",\"package\":\"" + pkg
                         + "\",\"error\":\"缺少 query 搜索关键词（或传 mode=\\\"image\\\" 进行以图搜款）\"}";
+            } else {
+                result = runTextSearch(ctx, s, platform, pkg, label, query);
             }
-            return runTextSearch(ctx, s, platform, pkg, label, query);
+            // If this call created the virtual display but failed before showing any result, close it to avoid leaking empty slots.
+            if (createdByMe) {
+                boolean okResult = false;
+                try { okResult = new JSONObject(result).optBoolean("ok", false); } catch (Throwable ignore) { }
+                if (!okResult) {
+                    try { VsScreen.closeSlot(ctx, effSlot, false, Boolean.FALSE); } catch (Throwable ignore) { }
+                }
+            }
+            return result;
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
         }
@@ -263,6 +279,9 @@ final class ShopSearch {
 
     private static String runImageSearch(Context ctx, VsScreen.Slot s, String platform, String pkg, String label,
                                          String srcImgPath, String fallbackQuery) throws Exception {
+        if (!isAllowedImagePath(srcImgPath)) {
+            return "{\"ok\":false,\"error\":\"image_path 被安全策略拒绝：仅允许 /storage/emulated/0 或 Amoo 私有 inbox/uploads 下的图片\"}";
+        }
         String comp = imageSearchComponent(platform);
         String[] staged = stageAndRegisterImage(ctx, srcImgPath);
         String stagedTmp = staged[0];
@@ -328,13 +347,39 @@ final class ShopSearch {
         return out.toString();
     }
 
+    /** Allowed roots for image_path inputs: user storage + this module's private inbox/uploads. */
+    static boolean isAllowedImagePath(String p) {
+        if (p == null) return false;
+        String t = p.trim();
+        if (t.isEmpty() || t.indexOf('\0') >= 0 || t.contains("..")) return false;
+        // Reject glob/wildcard/shell-meta characters in paths
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c == '*' || c == '?' || c == '[' || c == ']' || c == '`' || c == '$' || c == ';' || c == '|'
+                    || c == '&' || c == '<' || c == '>' || c == '\n' || c == '\r' || c == '\'' || c == '"' || c == '\\') {
+                return false;
+            }
+        }
+        String norm;
+        try {
+            java.nio.file.Path pth = java.nio.file.Paths.get(t).normalize();
+            norm = pth.toString().replace('\\', '/');
+        } catch (Throwable ignore) {
+            norm = t.replace('\\', '/');
+        }
+        if (norm.startsWith("/storage/emulated/0/")) return true;
+        if (norm.startsWith("/data/user/0/com.lead.amoo/files/inbox/")) return true;
+        if (norm.startsWith("/data/user/0/com.lead.amoo/files/uploads/")) return true;
+        return false;
+    }
+
     static String resolveBestImagePath(String explicitPath, String sessionLastImage) {
         return resolveBestImagePath(explicitPath, sessionLastImage, true);
     }
 
     static String resolveBestImagePath(String explicitPath, String sessionLastImage, boolean allowFallbackScan) {
-        if (isReadableImage(explicitPath)) return explicitPath.trim();
-        if (isReadableImage(sessionLastImage)) return sessionLastImage.trim();
+        if (isAllowedImagePath(explicitPath) && isReadableImage(explicitPath)) return explicitPath.trim();
+        if (isAllowedImagePath(sessionLastImage) && isReadableImage(sessionLastImage)) return sessionLastImage.trim();
         if (!allowFallbackScan) return "";
         // Fallback (official_auto bridge without explicit session scope): only accept recent (<10 min) non-temp/non-screenshot images
         String newestTmp = findNewestImageInDir(TMP_DIR, 600_000L);
@@ -346,6 +391,7 @@ final class ShopSearch {
 
     private static boolean isReadableImage(String p) {
         if (p == null || p.trim().isEmpty()) return false;
+        if (!isAllowedImagePath(p)) return false;
         String low = p.trim().toLowerCase(Locale.US);
         if (!low.endsWith(".jpg") && !low.endsWith(".jpeg") && !low.endsWith(".png") && !low.endsWith(".webp")) {
             return false;

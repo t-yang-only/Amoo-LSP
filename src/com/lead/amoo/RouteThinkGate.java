@@ -364,11 +364,36 @@ final class RouteThinkGate {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
                     try {
-                        if (p.getThrowable() != null) return;
                         String sid = (p.args != null && p.args.length > 0 && p.args[0] instanceof String) ? (String) p.args[0] : "";
-                        if (sid.isEmpty() || !sPendingHandoffCommit.remove(sid)) return;
-                        VsBridge.postAsync(Hook.app(), "/vs/history/handoff?cid="
-                                + java.net.URLEncoder.encode(sid, "UTF-8") + "&commit=true", "{}");
+                        if (p.getThrowable() != null) {
+                            if (!sid.isEmpty()) sPendingHandoffCommit.remove(sid); // send failed: keep un-synced turns pending
+                            return;
+                        }
+                        if (sid.isEmpty() || !sPendingHandoffCommit.contains(sid)) return;
+                        final Object res = p.getResult();
+                        final boolean completedSync = (res instanceof String);
+                        if (completedSync) {
+                            sPendingHandoffCommit.remove(sid);
+                            VsBridge.postAsync(Hook.app(), "/vs/history/handoff?cid="
+                                    + java.net.URLEncoder.encode(sid, "UTF-8") + "&commit=true", "{}");
+                        } else {
+                            // Kotlin suspend function returned COROUTINE_SUSPENDED: the frame write has NOT completed yet.
+                            // Defer the commit briefly; never mark seen while the send is still in flight.
+                            final android.content.Context appCtx = Hook.app();
+                            Thread t = new Thread(new Runnable() {
+                                @Override public void run() {
+                                    try {
+                                        Thread.sleep(8000L);
+                                        if (sPendingHandoffCommit.remove(sid)) {
+                                            VsBridge.postAsync(appCtx, "/vs/history/handoff?cid="
+                                                    + java.net.URLEncoder.encode(sid, "UTF-8") + "&commit=true", "{}");
+                                        }
+                                    } catch (Throwable ignore) { }
+                                }
+                            }, "amoo-handoff-commit");
+                            t.setDaemon(true);
+                            t.start();
+                        }
                     } catch (Throwable ignore) { }
                 }
             });

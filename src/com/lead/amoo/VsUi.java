@@ -63,12 +63,18 @@ final class VsUi {
         synchronized (WATCHER_LOCK) {
             try {
                 if (isAlive()) return;
+                // fail-closed: never launch the 9300 daemon without an auth token (it would refuse all calls anyway)
+                String tok = daemonToken();
+                if (tok.isEmpty()) {
+                    Log.w(TAG, "ensureWatcherRunning: VsServer token not ready, skip launching 9300 daemon");
+                    return;
+                }
                 String sc = "APK=$(pm path com.lead.amoo 2>/dev/null | head -n 1 | sed 's/^package://'); "
                         + "if [ -n \"$APK\" ] && [ -f \"$APK\" ]; then "
                         + "mkdir -p /data/local/tmp/dalvik-cache; "
                         + "nohup env ANDROID_DATA=/data/local/tmp CLASSPATH=\"$APK:/system/framework/uiautomator.jar\" "
                         + "/system/bin/app_process /system/bin com.lead.amoo.VsUiDaemon --idle-ms " + VsUiDaemon.DEFAULT_IDLE_MS
-                        + " --token " + SuExec.shQuote(VsServer.tokenValue() == null ? "" : VsServer.tokenValue())
+                        + " --token " + SuExec.shQuote(tok)
                         + " > /data/local/tmp/vs_ui_daemon.log 2>&1 < /dev/null & fi";
                 SuExec.run(sc, 4000L);
                 for (int i = 0; i < 12; i++) {
@@ -109,10 +115,19 @@ final class VsUi {
     }
 
     /** Appends the local X-Amoo-Vs-equivalent token query param expected by VsUiDaemon (9300). */
-    private static String withTok(String url) {
+    private static String daemonToken() {
         try {
             String tok = VsServer.tokenValue();
-            if (tok == null || tok.isEmpty()) return url;
+            return tok == null ? "" : tok.trim();
+        } catch (Throwable ignore) {
+            return "";
+        }
+    }
+
+    private static String withTok(String url) {
+        try {
+            String tok = daemonToken();
+            if (tok.isEmpty()) return url;
             return url + (url.indexOf('?') >= 0 ? "&" : "?") + "tok=" + URLEncoder.encode(tok, "UTF-8");
         } catch (Throwable ignore) {
             return url;

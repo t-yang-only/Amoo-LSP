@@ -386,7 +386,13 @@ final class ChatRelay {
     private static final long RECOVER_IMG_MAX_AGE_MS = 5 * 60 * 1000L;
     private static final int INBOX_MAX_FILES = 60;
     /** 已被某轮消费过的候选源文件（绝对路径），避免同一张图被后续未索引 fid 重复绑定。 */
-    private static final java.util.Set<String> RECOVERED_SOURCES = java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
+    private static final int MAX_RECOVERED_SOURCES = 200;
+    private static final java.util.Set<String> RECOVERED_SOURCES = java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(new java.util.LinkedHashMap<String, Boolean>() {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_RECOVERED_SOURCES;
+                }
+            }));
 
     /** 只允许恢复最近 5 分钟内生成的、尚未被消费过的图片；最多尝试 INBOX 上限清理。 */
     private static boolean isAllowedRecoverExt(String p) {
@@ -417,7 +423,7 @@ final class ChatRelay {
             // 每个目录取最新一张 -> 合并后按 mtime 取全局最新，确保命中本轮刚生成的那张（绝不跨目录拿旧图）。
             String cmd = "for d in " + AMOO_CACHE_ROOT + "/circle_select " + AMOO_CACHE_ROOT + "/galleryCache "
                     + AMOO_CACHE_ROOT + "/image_upload; do "
-                    + "f=$(ls -t \"$d\"/*.* 2>/dev/null | head -n 1); "
+                    + "f=$(ls -t \"$d\"/*.jpg \"$d\"/*.jpeg \"$d\"/*.png \"$d\"/*.webp \"$d\"/*.JPG \"$d\"/*.JPEG \"$d\"/*.PNG 2>/dev/null | head -n 1); "
                     + "[ -n \"$f\" ] && echo \"$(stat -c %Y \"$f\" 2>/dev/null)|$f\"; "
                     + "done | sort -rn | head -n 1";
             SuExec.Result lr = rootOk ? SuExec.runPrivileged(cmd, 5000L, 16384)
@@ -459,7 +465,10 @@ final class ChatRelay {
             String ext = lowSrc.endsWith(".png") ? ".png" : (lowSrc.endsWith(".webp") ? ".webp" : (lowSrc.endsWith(".jpeg") ? ".jpeg" : ".jpg"));
             File dest = new File(inbox, "recovered_" + safeFid + ext);
             SuExec.Result cp;
-            String cpCmd = "cp -f " + SuExec.shQuote(src) + " " + SuExec.shQuote(dest.getAbsolutePath());
+            // cp then chmod 0644 so the app process itself (non-root) can read the recovered file even when
+            // the source is an app-private 0600 cache file copied by root.
+            String cpCmd = "cp -f " + SuExec.shQuote(src) + " " + SuExec.shQuote(dest.getAbsolutePath())
+                    + " && chmod 0644 " + SuExec.shQuote(dest.getAbsolutePath());
             cp = rootOk ? SuExec.runPrivileged(cpCmd, 5000L, 4096) : SuExec.runUnprivileged(cpCmd, 5000L, 4096);
             if (!dest.isFile() || dest.length() <= 0L) {
                 Log.i(TAG, "recoverUnindexedImage copy failed src=" + src + " dest=" + dest.getAbsolutePath()
@@ -629,7 +638,9 @@ final class ChatRelay {
                     }
                     sb.append("</amoo_context_handoff>");
                     if (commit) {
-                        for (int i = start; i < pending.size(); i++) {
+                        // Mark the entire un-synced backlog seen (the returned window is the newest 8); older items
+                        // are superseded by that window and must not be re-injected in reverse order on later turns.
+                        for (int i = 0; i < pending.size(); i++) {
                             try { pending.get(i).put("_seen_off", true); dirty = true; } catch (Throwable ignore) { }
                         }
                     }
@@ -673,12 +684,9 @@ final class ChatRelay {
         String cid = param(query, "conversation_id");
         if (cid.isEmpty()) cid = req.optString("conversation_id", "");
         if (cid.isEmpty() || "cv-relay".equals(cid)) {
-            String recentOfficial = AuditStore.lastOfficialSessionId();
-            if (recentOfficial != null && !recentOfficial.isEmpty()) {
-                cid = recentOfficial;
-            } else {
-                cid = "agent:main:" + UUID.randomUUID().toString();
-            }
+            // Never bind an anonymous / cv-relay conversation to whichever official session happened to be active:
+            // always allocate a fresh isolated conversation id (prevents cross-conversation context leakage).
+            cid = "agent:main:" + UUID.randomUUID().toString();
         }
         Log.i(TAG, "chat cid=" + cid + " user=" + cut(userTurn.displayText, 100)
                 + " imgs=" + userTurn.imageDataUrls.size() + " files=" + userTurn.attachments.size());
@@ -1546,8 +1554,8 @@ final class ChatRelay {
                 // Timeout safety: mark any submitted-but-unfinished key so it is NOT executed a second time.
                 for (Integer k : submittedParallel) {
                     if (!precomputedOuts.containsKey(k)) {
-                        precomputedOuts.put(k, "{\"ok\":false,\"timeout\":true,\"error\":\"并行工具执行超过 30s 仍未返回，已防止重复执行\"}");
-                        precomputedElapsed.put(k, Long.valueOf(30000L));
+                        String prev = precomputedOuts.putIfAbsent(k, "{\"ok\":false,\"timeout\":true,\"error\":\"并行工具执行超过 30s 仍未返回，已防止重复执行\"}");
+                        if (prev == null) precomputedElapsed.put(k, Long.valueOf(30000L));
                     }
                 }
 
@@ -1855,7 +1863,8 @@ final class ChatRelay {
             try {
                 JSONObject o = new JSONObject(argsJson == null || argsJson.isEmpty() ? "{}" : argsJson);
                 String act = NetCapture.normalizeAction(o.optString("action", "capture"));
-                return "start".equals(act) || "status".equals(act) || "connections".equals(act) || "inspect".equals(act);
+                // start writes the shared tcpdump pid file; two parallel starts would race — keep only read-only actions parallel-safe.
+                return "status".equals(act) || "connections".equals(act) || "inspect".equals(act);
             } catch (Throwable ignore) {
                 return false;
             }

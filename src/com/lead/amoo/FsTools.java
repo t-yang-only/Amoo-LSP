@@ -52,15 +52,15 @@ final class FsTools {
 
     /** 私有系统目录：无论是否开启 root_cmd，命令文本一律不得直接访问（防止跨应用隐私读取）。 */
     private static final Pattern PAT_PRIVATE_DIRS = Pattern.compile(
-            "/(?:data/data|data/user|data/adb|data/misc|data/system|dev/block)(?:/|\\s|$|[;&|)])",
+            "/(?:data/data|data/user|data/user_de|data/adb|data/misc|data/misc_de|data/system|data/system_ce|dev/block)(?:/|\\s|$|[;&|)])",
             Pattern.CASE_INSENSITIVE);
 
-    /** 仅在关闭高权限命令行（root_cmd=false）时生效的非 Root 提权拦截。 */
+    /** 仅在关闭高权限命令行（root_cmd=false）时生效的非 Root 提权拦截（覆盖绝对路径如 /system/bin/su）。 */
     private static final Pattern PAT_NONROOT_PRIVESC = Pattern.compile(
-            "(^|[\\s;&|`(])(su|sudo|ksud|magisk|magiskpolicy|supolicy|nsenter|chroot|setenforce|mount|umount)(\\s|$|[;&|)])",
+            "(^|[\\s;&|`(])(?:(?:/[\\w.-]+)*/)?(su|sudo|ksud|magisk|magiskpolicy|supolicy|nsenter|chroot|setenforce|mount|umount)(\\s|$|[;&|)])",
             Pattern.CASE_INSENSITIVE);
 
-    /** 拦截对根分区或核心系统分区的递归删除（如 rm -rf /、rm -rf /system、rm -rf /data 等）。 */
+    /** 拦截对根分区或核心系统分区的递归删除（如 rm -rf /、rm -rf /system、rm -rf /data 等；在归一化去引号文本上匹配）。 */
     private static final Pattern PAT_WIPE_CORE_FS = Pattern.compile(
             "(^|[\\s;&|`(])(?:(?:busybox|toybox)\\s+)?(?:(?:/[\\w.-]+)*/)?rm\\s+[^;|&\\n]*-[a-z]*r[^;|&\\n]*\\s+(/|/(?:system|vendor|product|system_ext|odm|boot|dev|proc|sys|etc|apex|data)(?:/|\\s|$|[;&|)]))",
             Pattern.CASE_INSENSITIVE);
@@ -144,21 +144,176 @@ final class FsTools {
         return auditSysCmdRisk(cmd, true);
     }
 
-    /** True if a sed invocation uses the e (execute), w/W (write file) command or s///e,w flags. */
-    static boolean sedHasDangerousCommand(String cmd) {
-        if (cmd == null) return true;
-        // quoted script bodies
-        java.util.regex.Matcher q = Pattern.compile("'([^']*)'|\"([^\"]*)\"").matcher(cmd);
-        while (q.find()) {
-            String body = q.group(1) != null ? q.group(1) : q.group(2);
-            if (body == null) continue;
-            String[] parts = body.split("[;\n]");
-            for (String part : parts) {
-                String p = part.trim();
-                if (p.isEmpty()) continue;
-                if (p.matches("^\\d*\\s*[ewW](\\s|$).*")) return true;          // e / w file / W file
-                if (p.matches("^s(.).*\\1[a-zA-Z]*[ew].*$")) return true;       // s/a/b/e or s/a/b/w file
+    /** Removes shell quotes, collapses //, resolves /./ and ../ segments for path checks (lowercased). */
+    static String squashForPathScan(String cmd) {
+        if (cmd == null) return "";
+        StringBuilder out = new StringBuilder();
+        String[] toks = cmd.split("\\s+");
+        for (int i = 0; i < toks.length; i++) {
+            String t = toks[i];
+            if (i > 0) out.append(' ');
+            if (t.startsWith("/") || t.contains("/")) {
+                out.append(normalizePathToken(t));
+            } else {
+                out.append(t);
             }
+        }
+        return out.toString().replace("\"", "").replace("'", "").toLowerCase(Locale.US);
+    }
+
+    /** Normalizes an absolute path token: strips quotes, collapses //, resolves . and ... */
+    static String normalizePathToken(String raw) {
+        String t = raw == null ? "" : raw.replace("\"", "").replace("'", "");
+        // Strip trailing shell operators
+        String suffix = "";
+        while (t.length() > 0 && ";&|)".indexOf(t.charAt(t.length() - 1)) >= 0) {
+            suffix = t.charAt(t.length() - 1) + suffix;
+            t = t.substring(0, t.length() - 1);
+        }
+        boolean abs = t.startsWith("/");
+        if (!abs) return t + suffix;
+        String[] segs = t.split("/");
+        List<String> stack = new ArrayList<String>();
+        for (String sg : segs) {
+            if (sg.isEmpty() || ".".equals(sg)) continue;
+            if ("..".equals(sg)) {
+                if (!stack.isEmpty()) stack.remove(stack.size() - 1);
+            } else {
+                stack.add(sg);
+            }
+        }
+        StringBuilder sb = new StringBuilder("/");
+        for (int i = 0; i < stack.size(); i++) {
+            if (i > 0) sb.append('/');
+            sb.append(stack.get(i));
+        }
+        return sb.toString() + suffix;
+    }
+
+    /** Splits a shell stage respecting single/double quotes (returns raw tokens; quotes preserved in token text). */
+    static List<String> splitShellTokens(String s) {
+        List<String> out = new ArrayList<String>();
+        if (s == null) return out;
+        StringBuilder cur = new StringBuilder();
+        char quote = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (quote != 0) {
+                cur.append(ch);
+                if (ch == quote) quote = 0;
+            } else if (ch == '\'' || ch == '"') {
+                quote = ch;
+                cur.append(ch);
+            } else if (Character.isWhitespace(ch)) {
+                if (cur.length() > 0) { out.add(cur.toString()); cur.setLength(0); }
+            } else {
+                cur.append(ch);
+            }
+        }
+        if (cur.length() > 0) out.add(cur.toString());
+        return out;
+    }
+
+    /** Strict allowlist for sed: only -n/-E/-r and simple p/q/d or s/// without e/w flags. Anything else is rejected. */
+    static boolean isSafeSedInvocation(String stage) {
+        if (stage == null) return false;
+        if (stage.contains(" -i") || stage.contains("--in-place") || stage.contains(" -f") || stage.contains("--file")) return false;
+        List<String> toks = splitShellTokens(stage);
+        int i = 1;
+        // skip env assignments
+        while (i < toks.size() && toks.get(i).contains("=") && !toks.get(i).startsWith("-")) i++;
+        List<String> scripts = new ArrayList<String>();
+        boolean explicitScript = false;
+        for (; i < toks.size(); i++) {
+            String tk = toks.get(i);
+            if (tk.startsWith("--")) {
+                if ("--quiet".equals(tk) || "--silent".equals(tk) || "--regexp-extended".equals(tk)) continue;
+                return false; // reject unknown long options
+            }
+            if (tk.startsWith("-") && tk.length() > 1) {
+                String body = tk.substring(1);
+                if (body.startsWith("e")) {
+                    String rest = body.substring(1);
+                    if (rest.isEmpty()) { if (i + 1 < toks.size()) scripts.add(toks.get(++i)); else return false; }
+                    else scripts.add(rest);
+                    explicitScript = true;
+                    continue;
+                }
+                for (int k = 0; k < body.length(); k++) {
+                    char ch = body.charAt(k);
+                    if (ch != 'n' && ch != 'E' && ch != 'r') return false;
+                }
+                continue;
+            }
+            // first non-option token is the script (unless -e was used); later tokens are file operands
+            if (!explicitScript && scripts.isEmpty()) scripts.add(tk);
+        }
+        if (scripts.isEmpty()) return false;
+        for (String sc : scripts) {
+            if (!isSafeSedScript(sc)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isSafeSedScript(String raw) {
+        if (raw == null) return false;
+        String sc = raw.trim();
+        if (sc.length() >= 2 && ((sc.startsWith("'") && sc.endsWith("'")) || (sc.startsWith("\"") && sc.endsWith("\"")))) {
+            sc = sc.substring(1, sc.length() - 1).trim();
+        }
+        if (sc.isEmpty()) return false;
+        String[] parts = sc.split("[;\n]");
+        for (String part : parts) {
+            String p = part.trim();
+            if (p.isEmpty()) continue;
+            // print / delete / quit with optional single address or range, e.g. 1,5p / 10d / $p
+            if (p.matches("^(\\d+|\\$)?(\\s*,\\s*(\\d+|\\$))?\\s*[pdq]$")) continue;
+            // substitution without e/w flags: s<delim>pat<delim>rep<delim>flags
+            if (p.matches("^s(.).*\\1.*\\1[gpiI0-9]*$")) {
+                // ensure flags contain no e/w/W and script body has no nested e command markers after flags
+                int last = p.lastIndexOf(p.charAt(1));
+                if (last > 0 && last < p.length() - 1) {
+                    String flags = p.substring(last + 1);
+                    if (flags.matches("^[gpiI0-9]*$")) continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /** Strict tcpdump read-only check: only -r reads, never -w/-z/-G/-C combined short flags. */
+    static boolean isSafeTcpdumpInvocation(String stage) {
+        if (stage == null) return false;
+        List<String> toks = splitShellTokens(stage);
+        boolean hasR = false;
+        for (int i = 1; i < toks.size(); i++) {
+            String tk = toks.get(i);
+            if (!tk.startsWith("-") || tk.equals("-")) continue;
+            String body = tk.startsWith("--") ? tk.substring(2) : tk.substring(1);
+            if ("version".equals(body) || "help".equals(body)) continue;
+            if (tk.startsWith("--")) return false;
+            for (int k = 0; k < body.length(); k++) {
+                char ch = body.charAt(k);
+                if (ch == 'z' || ch == 'w' || ch == 'G' || ch == 'C' || ch == 'W' || ch == 'Z') return false;
+                if (ch == 'r') hasR = true;
+            }
+        }
+        return hasR;
+    }
+
+    static boolean isNetStateChange(String stage, String bin) {
+        String t = stage == null ? "" : stage.toLowerCase(Locale.US);
+        if ("ifconfig".equals(bin)) {
+            return t.contains(" down") || t.contains(" up") || t.contains(" netmask") || t.contains(" mtu")
+                    || t.contains(" hw ") || t.contains(" promisc") || t.contains(" -promisc");
+        }
+        if ("route".equals(bin)) {
+            return t.contains(" add ") || t.contains(" del ") || t.contains(" flush") || t.contains(" change ");
+        }
+        if ("arp".equals(bin)) {
+            return t.contains(" -s") || t.contains(" -d") || t.contains(" -f");
         }
         return false;
     }
@@ -181,17 +336,20 @@ final class FsTools {
         if (low.contains("/dev/block") && (low.contains("rm ") || low.contains("dd ") || low.contains(">") || low.contains("mkfs") || low.contains("wipe"))) {
             return "BLOCKED:禁止对块设备 /dev/block 执行破坏性写入";
         }
-        if (PAT_WIPE_CORE_FS.matcher(c).find()) {
+        String squash = squashForPathScan(c);
+        if (PAT_WIPE_CORE_FS.matcher(squash).find()) {
             return "BLOCKED:禁止对根分区或核心系统分区执行递归删除";
         }
 
         // 跨应用私有目录：无论 root_cmd 开关如何，命令文本一律硬拦截（fs_* 工具本身也只允许 /storage/emulated/0）
-        if (PAT_PRIVATE_DIRS.matcher(c).find()) {
+        // 匹配前先做路径归一化（折叠 //、/./、../、去引号），并拒绝通配符绕过
+        if (PAT_PRIVATE_DIRS.matcher(squash).find() || squash.contains("/data/d?ta") || squash.contains("/data/*")
+                || squash.contains("d?ta/data") || squash.contains("da?a/adb")) {
             return "BLOCKED:禁止通过命令行访问 /data/data、/data/adb 等系统或其它应用私有目录";
         }
         // 若用户显式关闭高权限命令行（root_cmd=false），额外维持非 Root 提权拦截
         if (!rootMode) {
-            if (PAT_NONROOT_PRIVESC.matcher(c).find()) {
+            if (PAT_NONROOT_PRIVESC.matcher(squash).find()) {
                 return "BLOCKED:当前已关闭高权限命令行，禁止提权（su/sudo/magisk/ksud）";
             }
         }
@@ -220,8 +378,8 @@ final class FsTools {
 
             if ("sed".equals(bin)) {
                 if (t.contains(" -i") || t.contains("--in-place")) return "NEEDS_APPROVAL:sed 原地修改文件";
-                // sed 的 e 命令可执行任意 shell 命令、w/W 可写文件，一律不免审
-                if (sedHasDangerousCommand(t)) return "NEEDS_APPROVAL:sed 脚本含执行(e)/写入(w/W)命令";
+                // 严格白名单：仅允许 -n/-E/-r 与简单 p/q/d 或 s///（无 e,w,W 标志）；任何 -f/地址/无引号/合并短参保守拒绝
+                if (!isSafeSedInvocation(t)) return "NEEDS_APPROVAL:sed 脚本/参数不在只读白名单（含执行/写入风险）";
                 continue;
             }
             if ("pm".equals(bin)) {
@@ -243,20 +401,40 @@ final class FsTools {
                 return "NEEDS_APPROVAL:wm 变更类子命令 " + sub;
             }
             if ("tcpdump".equals(bin)) {
-                boolean writeFlag = t.contains(" -w") || t.contains(" -z") || t.contains(" --z") || t.contains(" -G") || t.contains(" -C");
-                if (t.contains(" -D") || t.contains("--version") || (t.contains(" -r ") && !writeFlag)) {
-                    if (!writeFlag) continue;
-                }
+                if (isSafeTcpdumpInvocation(t)) continue;
                 return "NEEDS_APPROVAL:tcpdump 实时抓包或写文件/执行后处理建议优先使用 net_capture 工具";
             }
             if (!READONLY_BINS.contains(bin)) {
                 return "NEEDS_APPROVAL:命令 " + bin + " 不在纯只读白名单内";
             }
-            if ("find".equals(bin) && (t.contains("-delete") || t.contains("-exec") || t.contains("-ok"))) {
+            if ("find".equals(bin) && (t.contains("-delete") || t.contains("-exec") || t.contains("-ok")
+                    || t.contains("-fprint") || t.contains("-fprintf") || t.contains("-fls"))) {
                 return "NEEDS_APPROVAL:find 包含写入/执行动作";
             }
+            if ("sort".equals(bin) && (t.contains(" -o") || t.contains("--output"))) {
+                return "NEEDS_APPROVAL:sort 写文件参数 -o";
+            }
+            if ("xxd".equals(bin) && (t.contains(" -r") || t.contains("--revert"))) {
+                return "NEEDS_APPROVAL:xxd 反向写入参数 -r";
+            }
+            if (("ifconfig".equals(bin) || "route".equals(bin) || "arp".equals(bin)) && isNetStateChange(t, bin)) {
+                return "NEEDS_APPROVAL:" + bin + " 包含网络状态变更参数";
+            }
+            if (("ifconfig".equals(bin) || "route".equals(bin) || "arp".equals(bin)) && toks.length > idx + 1) {
+                // 仅允许无参或纯查询形式（ifconfig <iface> / ip route 之类）；修改型直接拒
+                String tail = t.substring(t.indexOf(bin) + bin.length()).trim();
+                if (!tail.isEmpty() && !"show".equals(tail) && !"-a".equals(tail) && !"-n".equals(tail)) {
+                    // ifconfig wlan0 / route -n / arp -n 属于只读
+                    String[] tt = tail.split("\\s+");
+                    boolean pureQuery = tt.length == 1 && ("-a".equals(tt[0]) || "-n".equals(tt[0]) || "-an".equals(tt[0])
+                            || tt[0].matches("^[A-Za-z0-9_.:-]+$") && !"down".equals(tt[0]) && !"up".equals(tt[0]));
+                    if (pureQuery) continue;
+                    return "NEEDS_APPROVAL:" + bin + " 非只读参数需确认";
+                }
+            }
             if ("ip".equals(bin) && ("add".equals(sub) || "del".equals(sub) || "set".equals(sub) || "flush".equals(sub)
-                    || t.contains(" add ") || t.contains(" del ") || t.contains(" set ") || t.contains(" flush "))) {
+                    || t.contains(" add ") || t.contains(" del ") || t.contains(" set ") || t.contains(" flush ")
+                    || t.contains(" down") || t.contains(" up") || t.contains(" change ") || t.contains(" replace ") || t.contains(" link set"))) {
                 return "NEEDS_APPROVAL:ip 包含网络配置变更参数";
             }
         }

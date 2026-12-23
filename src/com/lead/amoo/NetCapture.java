@@ -84,12 +84,20 @@ final class NetCapture {
     /** Validated kill of the background tcpdump PID stored in the private pid file. */
     static String killActiveTcpdumpCmd(String pidFile) {
         String q = SuExec.shQuote(pidFile);
-        return "if [ -f " + q + " ]; then TPID=$(tr -d ' \r\n' < " + q + " 2>/dev/null); "
+        return "if [ -f " + q + " ]; then TPID=$(tr -d ' \\r\\n' < " + q + " 2>/dev/null); "
                 + "case \"$TPID\" in ''|*[!0-9]*) TPID='';; esac; "
                 + "if [ -n \"$TPID\" ] && [ \"$TPID\" -gt 1 ]; then "
-                + "CMD=$(tr '\0' ' ' < /proc/$TPID/cmdline 2>/dev/null); "
+                + "CMD=$(tr '\\0' ' ' < /proc/$TPID/cmdline 2>/dev/null); "
                 + "case \"$CMD\" in *tcpdump*) kill -INT $TPID 2>/dev/null || true; sleep 0.4; kill -TERM $TPID 2>/dev/null || true;; esac; "
                 + "fi; rm -f " + q + "; fi";
+    }
+
+    /** Shell snippet: resolves TPID from the private pid file and validates /proc/$TPID/cmdline contains tcpdump. */
+    static String validatedTcpdumpPidSnippet(String pidFile) {
+        String q = SuExec.shQuote(pidFile);
+        return "TPID=''; if [ -f " + q + " ]; then T=$(tr -d ' \\r\\n' < " + q + " 2>/dev/null); "
+                + "case \"$T\" in ''|*[!0-9]*) ;; *) if [ \"$T\" -gt 1 ]; then "
+                + "C=$(tr '\\0' ' ' < /proc/$T/cmdline 2>/dev/null); case \"$C\" in *tcpdump*) TPID=\"$T\";; esac; fi;; esac; fi; ";
     }
 
     private static final Pattern PAT_IFACE = Pattern.compile("^[A-Za-z0-9_.:-]{1,32}$");
@@ -249,8 +257,12 @@ final class NetCapture {
         }
     }
 
-    /** 探测本机可用的 tcpdump 二进制路径（兼容 Termux、系统、KSU/Magisk、/data/local/tmp）。 */
+    /** 探测本机可用的 tcpdump 二进制路径（兼容 Termux、系统、KSU/Magisk、/data/local/tmp）；遵守 root_cmd 开关。 */
     static String findTcpdumpBin() {
+        return findTcpdumpBin(null);
+    }
+
+    static String findTcpdumpBin(Context ctx) {
         try {
             String probe = "for p in "
                     + "/data/data/com.termux/files/usr/bin/tcpdump "
@@ -258,7 +270,7 @@ final class NetCapture {
                     + "/data/adb/ksu/bin/tcpdump /data/local/tmp/tcpdump; do "
                     + "if [ -x \"$p\" ]; then echo \"$p\"; exit 0; fi; done; "
                     + "command -v tcpdump 2>/dev/null || true";
-            SuExec.Result r = SuExec.runPrivileged(probe, 5000L, 4096);
+            SuExec.Result r = runShell(ctx, probe, 5000L, 4096);
             if (!r.timedOut && r.output != null) {
                 String[] lines = r.output.split("\n");
                 for (String ln : lines) {
@@ -273,7 +285,7 @@ final class NetCapture {
     private static String runOneShotCapture(Context ctx, String iface, String bpfFilter, String pkg,
                                             int durationSec, int maxPackets, int snaplen, boolean fullPayload) throws Exception {
         if (!rootAllowed(ctx)) return rootRequiredJson("capture");
-        String bin = findTcpdumpBin();
+        String bin = findTcpdumpBin(ctx);
         if (bin.isEmpty()) {
             JSONObject fb = new JSONObject();
             fb.put("ok", false);
@@ -331,7 +343,7 @@ final class NetCapture {
     private static String startBackgroundCapture(Context ctx, String iface, String bpfFilter, String pkg,
                                                  int maxDurSec, int maxPackets, int snaplen) throws Exception {
         if (!rootAllowed(ctx)) return rootRequiredJson("start");
-        String bin = findTcpdumpBin();
+        String bin = findTcpdumpBin(ctx);
         if (bin.isEmpty()) {
             return "{\"ok\":false,\"tcpdump_missing\":true,\"error\":\"未检测到 tcpdump，请先通过 sys_cmd 安装（pkg install -y root-repo && pkg install -y tcpdump）\"}";
         }
@@ -356,7 +368,7 @@ final class NetCapture {
                 + "nohup sh -c " + SuExec.shQuote(
                 tdCmd + " >/dev/null 2>" + SuExec.shQuote(pcapPath + ".err") + " & "
                         + "TPID=$!; echo $TPID > " + SuExec.shQuote(pidFile) + "; "
-                        + "(sleep " + maxDurSec + "; kill -INT $TPID 2>/dev/null || true) >/dev/null 2>&1 & "
+                        + "(sleep " + maxDurSec + "; C=$(tr \"\\0\" \" \" < /proc/$TPID/cmdline 2>/dev/null); case \"$C\" in *tcpdump*) kill -INT $TPID 2>/dev/null || true;; esac) >/dev/null 2>&1 & "
                         + "wait $TPID 2>/dev/null || true")
                 + " >/dev/null 2>&1 & "
                 + "sleep 0.35; cat " + SuExec.shQuote(pidFile) + " 2>/dev/null || echo NO_PID";
@@ -412,14 +424,15 @@ final class NetCapture {
             sActiveStartedAt = 0L;
             sActiveMaxDuration = 0;
         }
+        if (!rootAllowed(ctx)) return rootRequiredJson("stop");
         if (ctx != null) {
-            try { SuExec.runPrivileged(killActiveTcpdumpCmd(activePidFile(ctx)), 6000L, 4096); } catch (Throwable ignore) { }
+            try { runShell(ctx, killActiveTcpdumpCmd(activePidFile(ctx)), 6000L, 4096); } catch (Throwable ignore) { }
         }
 
         if (pcapPath == null || pcapPath.isEmpty()) {
             return "{\"ok\":true,\"action\":\"stop\",\"was_running\":false,\"note\":\"当前没有运行中的后台抓包\"}";
         }
-        String bin = findTcpdumpBin();
+        String bin = findTcpdumpBin(ctx);
         JSONObject summary = analyzePcapFile(ctx, bin, pcapPath, "", 100, fullPayload);
         summary.put("action", "stop");
         summary.put("capture_id", capId);
@@ -433,9 +446,10 @@ final class NetCapture {
         JSONObject out = new JSONObject();
         out.put("ok", true);
         out.put("action", "status");
-        String bin = findTcpdumpBin();
+        String bin = findTcpdumpBin(ctx);
         out.put("tcpdump_available", !bin.isEmpty());
         out.put("tcpdump_bin", bin);
+        out.put("root_allowed", rootAllowed(ctx));
 
         boolean running = false;
         String capId, pcap, iface, filter;
@@ -447,14 +461,11 @@ final class NetCapture {
             filter = sActiveFilter;
             startedAt = sActiveStartedAt;
         }
-        if (!capId.isEmpty() && ctx != null) {
+        if (!capId.isEmpty() && ctx != null && rootAllowed(ctx)) {
             String pf = activePidFile(ctx);
-            SuExec.Result chk = SuExec.runPrivileged(
-                    "if [ -f " + SuExec.shQuote(pf) + " ]; then "
-                            + "TPID=$(tr -d ' \r\n' < " + SuExec.shQuote(pf) + " 2>/dev/null); "
-                            + "case \"$TPID\" in ''|*[!0-9]*) echo DEAD;; *) kill -0 $TPID 2>/dev/null && echo ALIVE || echo DEAD;; esac; "
-                            + "else echo DEAD; fi",
-                    4000L, 1024);
+            String sh = validatedTcpdumpPidSnippet(pf)
+                    + "if [ -n \"$TPID\" ]; then kill -0 $TPID 2>/dev/null && echo ALIVE || echo DEAD; else echo DEAD; fi";
+            SuExec.Result chk = runShell(ctx, sh, 4000L, 1024);
             running = chk.output != null && chk.output.contains("ALIVE");
         }
         out.put("running", running);
@@ -499,6 +510,7 @@ final class NetCapture {
                 || file.endsWith("amoo_net.log")) {
             return inspectAmooNetLog(ctx, grep, limit);
         }
+        if (!rootAllowed(ctx)) return rootRequiredJson("inspect");
         String target = file;
         if (target.isEmpty()) {
             // 默认选最新一份 pcap
@@ -525,7 +537,7 @@ final class NetCapture {
         if (resolved == null || !FsTools.isInsideUserStorage(resolved)) {
             return "{\"ok\":false,\"error\":\"仅允许读取 /storage/emulated/0 内的 pcap 文件\"}";
         }
-        String bin = findTcpdumpBin();
+        String bin = findTcpdumpBin(ctx);
         if (bin.isEmpty()) {
             return "{\"ok\":false,\"tcpdump_missing\":true,\"error\":\"未找到 tcpdump，无法离线解析 pcap\"}";
         }

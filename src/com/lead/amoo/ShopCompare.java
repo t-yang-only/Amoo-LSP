@@ -152,6 +152,10 @@ final class ShopCompare {
         return assigned;
     }
 
+    /** In-process reservation set to avoid TOCTOU between idleSlots() and createSlot(). */
+    private static final Object RESERVE_LOCK = new Object();
+    private static final Set<Integer> RESERVED_SLOTS = new LinkedHashSet<Integer>();
+
     private static int preferredSlotFor(String platform) {
         if ("taobao".equals(platform)) return 1;
         if ("jd".equals(platform)) return 2;
@@ -198,9 +202,16 @@ final class ShopCompare {
         }
         final String upstreamUrl = AiReviewer.buildCompletionsUrl(base);
 
-        final Map<String, Integer> slotMap = allocatePlatformSlots(platforms, idleSlots());
-        if (slotMap.size() < platforms.size()) {
-            return "{\"ok\":false,\"error\":\"空闲虚拟屏槽位不足（需要 " + platforms.size() + " 个空闲槽位，当前空闲：" + idleSlots() + "），请先关闭已占用的虚拟屏\"}";
+        final Map<String, Integer> slotMap;
+        synchronized (RESERVE_LOCK) {
+            List<Integer> free = idleSlots();
+            free.removeAll(RESERVED_SLOTS);
+            slotMap = allocatePlatformSlots(platforms, free);
+            if (slotMap.size() < platforms.size()) {
+                return "{\"ok\":false,\"error\":\"空闲虚拟屏槽位不足（需要 " + platforms.size() + " 个空闲槽位，当前空闲：" + free + "），请先关闭已占用的虚拟屏\"}";
+            }
+            // Reserve chosen slots atomically so concurrent ShopCompare calls cannot double-allocate.
+            RESERVED_SLOTS.addAll(slotMap.values());
         }
         final ChatRelay.DeltaSink parentSink = ChatRelay.currentProgressSink();
         final Object sinkLock = new Object();
@@ -220,7 +231,9 @@ final class ShopCompare {
             }
         });
 
-        final String[] sharedQueryHolder = new String[]{explicitQuery};
+        final java.util.concurrent.atomic.AtomicReference<String> sharedQueryRef =
+                new java.util.concurrent.atomic.AtomicReference<String>(explicitQuery == null ? "" : explicitQuery);
+        // Backward-compatible array view removed: all readers/writers below use sharedQueryRef for JMM visibility.
         final java.util.concurrent.CountDownLatch queryReady = new java.util.concurrent.CountDownLatch(
                 ("image".equals(mode) && explicitQuery.isEmpty()) ? 1 : 0);
 
@@ -233,8 +246,8 @@ final class ShopCompare {
                         emitProgress(parentSink, sinkLock, "[识图] 正在提取图片商品关键词供京东/拼多多并发检索…\n");
                         String kw = ChatRelay.identifyProductKeywordFromImage(upstreamUrl, apiKey, finalModel, imgPath);
                         if (kw != null && !kw.trim().isEmpty()) {
-                            sharedQueryHolder[0] = kw.trim();
-                            emitProgress(parentSink, sinkLock, "[识图] 已识别商品词：「" + sharedQueryHolder[0]
+                            sharedQueryRef.set(kw.trim());
+                            emitProgress(parentSink, sinkLock, "[识图] 已识别商品词：「" + sharedQueryRef.get()
                                     + "」（" + (SystemClock.uptimeMillis() - kt0) + "ms）\n");
                         } else {
                             emitProgress(parentSink, sinkLock, "[识图] 未提取到明确商品词，将等待淘宝拍立淘标题补充\n");
@@ -243,10 +256,10 @@ final class ShopCompare {
                         Log.w(TAG, "vision keyword err: " + t);
                     } finally {
                         // If vision gave no keyword, wait briefly for Taobao 拍立淘 title supplement before releasing waiters
-                        if (sharedQueryHolder[0] == null || sharedQueryHolder[0].isEmpty()) {
+                        if (sharedQueryRef.get() == null || sharedQueryRef.get().isEmpty()) {
                             long dl = SystemClock.uptimeMillis() + 12000L;
                             while (SystemClock.uptimeMillis() < dl
-                                    && (sharedQueryHolder[0] == null || sharedQueryHolder[0].isEmpty())) {
+                                    && (sharedQueryRef.get() == null || sharedQueryRef.get().isEmpty())) {
                                 try { Thread.sleep(200L); } catch (InterruptedException ie) { break; }
                             }
                         }
@@ -270,7 +283,7 @@ final class ShopCompare {
                     final boolean[] openedByMe = new boolean[]{false};
                     try {
                         boolean useDirectImg = "image".equals(mode) && ShopSearch.isDirectImageSearchReliable(platform) && !imgPath.isEmpty();
-                        String myQuery = sharedQueryHolder[0];
+                        String myQuery = sharedQueryRef.get();
                         String searchMethod = useDirectImg ? "direct_image_search" : "text_search";
 
                         if ("image".equals(mode) && !useDirectImg && (myQuery == null || myQuery.isEmpty())) {
@@ -280,10 +293,10 @@ final class ShopCompare {
                             }
                             long waitTitleDl = SystemClock.uptimeMillis() + 8000L;
                             while (SystemClock.uptimeMillis() < waitTitleDl
-                                    && (sharedQueryHolder[0] == null || sharedQueryHolder[0].isEmpty())) {
+                                    && (sharedQueryRef.get() == null || sharedQueryRef.get().isEmpty())) {
                                 try { Thread.sleep(200L); } catch (InterruptedException ie) { break; }
                             }
-                            myQuery = sharedQueryHolder[0];
+                            myQuery = sharedQueryRef.get();
                             if (myQuery == null || myQuery.isEmpty()) {
                                 return buildErrorResult(platform, label, slot, -1, "image_keyword_unavailable",
                                         "该平台后台以图搜款在 Android 16 虚屏不可用，且未能从图片提取商品关键词",
@@ -330,11 +343,11 @@ final class ShopCompare {
                                 maxRounds, maxItems, timeoutSec * 1000L, pt0, myTag, parentSink, sinkLock);
 
                         // If Taobao 拍立淘 got an exact title while vision keyword was still empty, populate it for late waiters
-                        if (useDirectImg && sharedQueryHolder[0].isEmpty()) {
+                        if (useDirectImg && sharedQueryRef.get().isEmpty()) {
                             JSONArray items = subRes.optJSONArray("items");
                             if (items != null && items.length() > 0) {
                                 String t0 = items.optJSONObject(0).optString("title", "").trim();
-                                if (!t0.isEmpty()) sharedQueryHolder[0] = cut(t0, 20);
+                                if (!t0.isEmpty()) sharedQueryRef.compareAndSet("", cut(t0, 20));
                             }
                         }
                         return subRes;
@@ -387,9 +400,10 @@ final class ShopCompare {
                 }
             }
         }
+        synchronized (RESERVE_LOCK) { RESERVED_SLOTS.removeAll(slotMap.values()); }
 
         long wallElapsed = SystemClock.uptimeMillis() - wallStart;
-        JSONObject merged = mergeAndSortComparison(mode, sharedQueryHolder[0], imgPath, results, wallElapsed, keepOpen);
+        JSONObject merged = mergeAndSortComparison(mode, sharedQueryRef.get(), imgPath, results, wallElapsed, keepOpen);
         emitProgress(parentSink, sinkLock, "并行比价完成，总耗时 " + String.format(Locale.US, "%.1fs", wallElapsed / 1000.0)
                 + "（加速比 " + merged.optString("parallel_speedup", "1.0x") + "），已提取 "
                 + merged.optInt("total_items", 0) + " 条商品报价。\n");

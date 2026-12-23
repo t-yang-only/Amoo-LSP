@@ -321,13 +321,19 @@ final class VsServer {
      */
     private static String runGatedDirect(Context ctx, String toolName, String argsJson, DirectExec exec) {
         long t0 = SystemClock.uptimeMillis();
-        String denied = null;
+        String scriptBody = toolName;
+        try { scriptBody = AiReviewer.extractExecutionScript(toolName, argsJson); } catch (Throwable ignore) { }
+        String denied;
         try {
             denied = PermissionGate.checkOrPrompt(ctx, toolName, argsJson, "", "vs-direct", "vs_direct");
-        } catch (Throwable ignore) { }
+        } catch (Throwable gateErr) {
+            // fail-closed: a broken gate must never let privileged tools run unaudited
+            denied = "{\"ok\":false,\"denied\":true,\"error\":\"权限门禁异常，已拒绝执行："
+                    + VsScreen.esc(String.valueOf(gateErr)) + "\"}";
+        }
         if (denied != null) {
             AuditStore.recordAction(ctx, "vs_direct", "vs-direct", "vs_direct", toolName, argsJson,
-                    toolName, "", false, 1, SystemClock.uptimeMillis() - t0, cut(denied, 300));
+                    scriptBody, "", false, 1, SystemClock.uptimeMillis() - t0, cut(denied, 300));
             return denied;
         }
         boolean ok = false;
@@ -336,13 +342,19 @@ final class VsServer {
         try {
             out = exec.run();
             ok = out != null && !out.contains("\"ok\":false");
+            try {
+                JSONObject oj = new JSONObject(out == null ? "{}" : out);
+                exitCode = oj.optInt("exitCode", ok ? 0 : 1);
+            } catch (Throwable ignore) {
+                exitCode = ok ? 0 : 1;
+            }
         } catch (Throwable t) {
             out = "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
             exitCode = 1;
         }
         try {
             AuditStore.recordAction(ctx, "vs_direct", "vs-direct", "vs_direct", toolName, argsJson,
-                    toolName, "", ok, exitCode, SystemClock.uptimeMillis() - t0, cut(out, 300));
+                    scriptBody, "", ok, exitCode, SystemClock.uptimeMillis() - t0, cut(out, 300));
         } catch (Throwable ignore) { }
         return out;
     }
@@ -431,12 +443,34 @@ final class VsServer {
 
         // ---- Direct Local Filesystem & System CLI Tools (Zero Virtual Display!) ----
         if ("/vs/fs/list".equals(path)) return FsTools.list(arg(p, jb, "path"), argBool(p, jb, "recursive", false), argInt(p, jb, "max_depth", 2), argInt(p, jb, "limit", 120));
-        if ("/vs/fs/move".equals(path)) return FsTools.move(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
-        if ("/vs/fs/copy".equals(path)) return FsTools.copy(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
-        if ("/vs/fs/mkdir".equals(path)) return FsTools.mkdir(arg(p, jb, "path"));
-        if ("/vs/fs/delete".equals(path)) return FsTools.delete(ctx, arg(p, jb, "path"), argBool(p, jb, "recursive", false));
+        if ("/vs/fs/move".equals(path)) {
+            final String fFrom = arg(p, jb, "from"), fTo = arg(p, jb, "to");
+            final boolean fOw = argBool(p, jb, "overwrite", false);
+            JSONObject oa = new JSONObject(); try { oa.put("from", fFrom); oa.put("to", fTo); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_move", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.move(ctx, fFrom, fTo, fOw); } });
+        }
+        if ("/vs/fs/copy".equals(path)) {
+            final String fFrom = arg(p, jb, "from"), fTo = arg(p, jb, "to");
+            final boolean fOw = argBool(p, jb, "overwrite", false);
+            JSONObject oa = new JSONObject(); try { oa.put("from", fFrom); oa.put("to", fTo); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_copy", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.copy(ctx, fFrom, fTo, fOw); } });
+        }
+        if ("/vs/fs/mkdir".equals(path)) {
+            final String fPath = arg(p, jb, "path");
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_mkdir", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.mkdir(fPath); } });
+        }
+        if ("/vs/fs/delete".equals(path)) {
+            final String fPath = arg(p, jb, "path"); final boolean fRec = argBool(p, jb, "recursive", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); oa.put("recursive", fRec); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_delete", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.delete(ctx, fPath, fRec); } });
+        }
         if ("/vs/fs/read".equals(path)) return FsTools.read(arg(p, jb, "path"), argInt(p, jb, "max_chars", 32000));
-        if ("/vs/fs/write".equals(path)) return FsTools.write(ctx, arg(p, jb, "path"), arg(p, jb, "content"), argBool(p, jb, "append", false));
+        if ("/vs/fs/write".equals(path)) {
+            final String fPath = arg(p, jb, "path"), fContent = arg(p, jb, "content"); final boolean fApp = argBool(p, jb, "append", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_write", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.write(ctx, fPath, fContent, fApp); } });
+        }
         if ("/vs/fs/search".equals(path)) return FsTools.search(arg(p, jb, "query"), arg(p, jb, "dir"), arg(p, jb, "type"), argInt(p, jb, "max_results", 40));
         if ("/vs/sys/cmd".equals(path)) {
             String cmd = arg(p, jb, "cmd");
@@ -551,8 +585,9 @@ final class VsServer {
                     + ",\"displayId\":" + did + ",\"nodes\":" + n + ",\"shot\":" + shot + "}";
         }
         if ("/vs/cmd".equals(path)) {
-            String text = arg(p, jb, "text");
-            return VsCmd.runOnSlot(ctx, slot, text == null ? "" : text);
+            final String text = arg(p, jb, "text");
+            JSONObject oa = new JSONObject(); try { oa.put("cmd", text); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "vs_cmd", oa.toString(), new DirectExec() { @Override public String run() { return VsCmd.runOnSlot(ctx, slot, text == null ? "" : text); } });
         }
         if ("/vs/swipe".equals(path)) {
             VsScreen.settleRefresh(slot);
@@ -618,7 +653,11 @@ final class VsServer {
         if ("/vs/kb/search".equals(path)) return KbStore.search(arg(p, jb, "query"), arg(p, jb, "dir"));
         if ("/vs/kb/mkdir".equals(path)) return KbStore.mkdir(arg(p, jb, "path"));
         if ("/vs/kb/move".equals(path)) return KbStore.move(arg(p, jb, "from"), arg(p, jb, "to"));
-        if ("/vs/kb/delete".equals(path)) return KbStore.delete(arg(p, jb, "path"), argBool(p, jb, "force", false));
+        if ("/vs/kb/delete".equals(path)) {
+            final String fPath = arg(p, jb, "path"); final boolean fForce = argBool(p, jb, "force", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "kb_delete", oa.toString(), new DirectExec() { @Override public String run() { return KbStore.delete(fPath, fForce); } });
+        }
         if ("/vs/kb/init".equals(path)) return KbStore.ensureScaffold(ctx);
         if ("/vs/kb/bootstrap".equals(path)) return KbStore.buildBootstrapJson(ctx, argInt(p, jb, "max", 2200));
         if ("/vs/history/record".equals(path)) {
