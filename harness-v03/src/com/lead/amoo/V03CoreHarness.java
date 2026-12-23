@@ -904,6 +904,38 @@ public final class V03CoreHarness {
                 VsCmd.isRiskyRetryTarget("立即购买", "") && VsCmd.isRiskyRetryTarget("", "提交订单")
                 && VsCmd.isRiskyRetryTarget("Confirm", "") && !VsCmd.isRiskyRetryTarget("教务入口2", "按钮"), "");
 
+        // ---- Bot integration Stage 1: events parse, cursor dedupe & session mapping ----
+        String evBody1 = "{\"ok\":true,\"cursor\":2,\"events\":["
+                + "{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m1\",\"bot\":\"ting_build\",\"chat_id\":\"c1\",\"chat_title\":\"T\",\"role\":\"user\",\"kind\":\"ask\",\"text\":\"hello\",\"ts\":1700000001},"
+                + "{\"seq\":2,\"type\":\"message\",\"msg_id\":\"m2\",\"bot\":\"ting_build\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"text\":\"world\",\"ts\":1700000002}]}";
+        JSONObject store = BotStore.emptyStore();
+        JSONObject parsedEv = BotConnector.parseEventsResponse(evBody1);
+        check("bot_events_parse",
+                parsedEv != null && parsedEv.optBoolean("ok") && parsedEv.optInt("cursor", -1) == 2
+                && parsedEv.optJSONArray("events").length() == 2
+                && BotConnector.parseEventsResponse("{\"ok\":false}") == null
+                && BotConnector.parseEventsResponse("not json") == null
+                && BotConnector.buildEventsUrl("http://127.0.0.1:19200/", 7, 50, 15)
+                        .equals("http://127.0.0.1:19200/bot/events?after=7&limit=50&wait=15"), "");
+        int n1 = BotConnector.ingestResponseText(store, evBody1);
+        int n2 = BotConnector.ingestResponseText(store, evBody1);
+        String evBody2 = "{\"ok\":true,\"cursor\":3,\"events\":[{\"seq\":3,\"type\":\"message\",\"msg_id\":\"m3\",\"bot\":\"ting_build\",\"chat_id\":\"c2\",\"role\":\"user\",\"text\":\"second chat\",\"ts\":1700000003}]}";
+        int n3 = BotConnector.ingestResponseText(store, evBody2);
+        check("bot_cursor_dedupe",
+                n1 == 2 && n2 == 0 && n3 == 1
+                && BotStore.cursorOf(store) == 3
+                && BotStore.messages(store, "ting_build", "c1").length() == 2
+                && BotStore.chatsList(store).length() == 2, "n1=" + n1 + " n2=" + n2 + " n3=" + n3 + " cur=" + BotStore.cursorOf(store));
+        check("bot_session_map",
+                "bot:ting_build:c1".equals(BotStore.conversationId("ting_build", "c1"))
+                && "bot::c1".equals(BotStore.conversationId("", "c1"))
+                && BotStore.totalUnread(store) == 2
+                && BotStore.messages(store, "ting_build", "c1").optJSONObject(0).optString("role").equals("user")
+                && BotStore.messages(store, "ting_build", "c1").optJSONObject(1).optString("role").equals("assistant")
+                && BotStore.buildSendBody("c1", "ting_build", "hi", "m1", "k1").optString("reply_to").equals("m1")
+                && Store.str(Store.defaultsJson(), Store.K_BOT_ENABLED, "x").equals("false")
+                && Store.str(Store.defaultsJson(), Store.K_BOT_NOTIFY_PREVIEW, "x").equals("false"), "");
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

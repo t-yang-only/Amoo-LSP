@@ -30,6 +30,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
@@ -151,6 +152,7 @@ public class SettingsActivity extends Activity {
         buildMediaAndSearchCard(root, cfg);
         buildAuditCard(root, cfg);
         buildThirdPartyCard(root, cfg);
+        buildBotCard(root, cfg);
         buildLabAccordionCard(root, cfg);
         buildFooter(root);
 
@@ -685,6 +687,84 @@ public class SettingsActivity extends Activity {
         addField(card, "Coze 中转端点", Store.K_COZE_BASE, "http://127.0.0.1:9100/", 0, false);
 
         addNote(card, "auto 永远走官方 Amoo；选定自定义模型时经本地中转转发到上面的 OpenAI 兼容 API。");
+        root.addView(card);
+    }
+
+    // ---------------------------------------------------------------- Card 4b: Third-party Bot bridge
+
+    private void buildBotCard(LinearLayout root, JSONObject cfg) {
+        LinearLayout card = card();
+        addSectionHeader(card, "第三方 Bot 接入（Orca 桥接）", null);
+        addSwitchRow(card, "启用 Bot 接入", "开启后通过 PC 侧 orca-amoo-bridge 接收/发送 Orca bot 会话消息",
+                Store.K_BOT_ENABLED, false, new Runnable() {
+                    @Override public void run() {
+                        JSONObject cur = CfgClient.get(SettingsActivity.this);
+                        if (Store.bool(cur, Store.K_BOT_ENABLED, false)) BotConnector.startLoop(SettingsActivity.this);
+                        else BotConnector.stopLoop();
+                    }
+                });
+        addDivider(card, 10);
+        addField(card, "桥接地址（Bot Base URL）", Store.K_BOT_BASE_URL, "http://<PC局域网IP>:19200", 0, false);
+        addField(card, "桥接令牌（Bot Token）", Store.K_BOT_TOKEN, "bridge_config.json 中的 token",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
+        addField(card, "监听 Bot 名称（逗号分隔，留空=全部）", Store.K_BOT_NAMES, "如 ting_build", 0, false);
+        addField(card, "长轮询等待秒数（0-25）", Store.K_BOT_POLL_SEC, "15", 0, false);
+        addDivider(card, 8);
+        addSwitchRow(card, "接收系统通知", "新 bot 消息在状态下拉通知；需授予通知权限",
+                Store.K_BOT_NOTIFY, true, null);
+        addSwitchRow(card, "通知显示消息预览", "关闭时锁屏/通知栏仅显示「收到新消息」（VISIBILITY_PRIVATE）",
+                Store.K_BOT_NOTIFY_PREVIEW, false, null);
+
+        TextView testBtn = new TextView(this);
+        testBtn.setText("测试连接（/ping + 鉴权）");
+        testBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        testBtn.setTypeface(UiStyle.medium());
+        testBtn.setTextColor(UiStyle.ACCENT_TEXT);
+        testBtn.setGravity(Gravity.CENTER);
+        testBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
+        testBtn.setBackground(UiStyle.rippleRounded(this, UiStyle.ACCENT_SOFT, 14, UiStyle.ACCENT_STROKE, 1f, UiStyle.RIPPLE_ACCENT));
+        testBtn.setClickable(true);
+        UiStyle.applyPressScale(testBtn);
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        blp.topMargin = dp(12);
+        testBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        final String res = BotConnector.testConnection(SettingsActivity.this);
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                try {
+                                    JSONObject jo = new JSONObject(res);
+                                    if (jo.optBoolean("ok", false)) {
+                                        JSONArray bots = jo.optJSONArray("bots");
+                                        StringBuilder names = new StringBuilder();
+                                        if (bots != null) {
+                                            for (int i = 0; i < bots.length(); i++) {
+                                                if (i > 0) names.append("、");
+                                                names.append(bots.optString(i));
+                                            }
+                                        }
+                                        Toast.makeText(SettingsActivity.this,
+                                                "连接成功：" + jo.optString("service", "bridge") + " v" + jo.optString("version", "")
+                                                        + "\nBots(" + (bots == null ? 0 : bots.length()) + ")：" + names
+                                                        + "\n会话数：" + jo.optInt("chats", 0),
+                                                Toast.LENGTH_LONG).show();
+                                    } else {
+                                        Toast.makeText(SettingsActivity.this,
+                                                "连接失败：" + jo.optString("error", res), Toast.LENGTH_LONG).show();
+                                    }
+                                } catch (Throwable ignore) {
+                                    Toast.makeText(SettingsActivity.this, res, Toast.LENGTH_LONG).show();
+                                }
+                            }
+                        });
+                    }
+                }, "amoo-bot-test").start();
+            }
+        });
+        card.addView(testBtn, blp);
+        addNote(card, "PC 桥默认只监听回环/局域网地址（不建隧道/端口转发）；桥接端点在 D:\\moblie\\work\\orca-amoo-bridge\\bridge.py。");
         root.addView(card);
     }
 
