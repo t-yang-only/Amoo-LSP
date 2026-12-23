@@ -232,7 +232,7 @@ public final class V03CoreHarness {
                 && upData.optString("rel_path").endsWith("_notes_demo.txt"), upRep.body);
         check("upload_exact_bytes", upData.optInt("bytes") == "hello amoo public repo!".getBytes("UTF-8").length, upRep.body);
 
-        // ---- 10. FsTools path sandbox & non-root command audit ----
+        // ---- 10. FsTools path sandbox & command risk audit (root default + non-root downgrade) ----
         check("fs_resolve_alias_cn", "/storage/emulated/0/Download/a.txt".equals(FsTools.resolvePath("下载/a.txt")), FsTools.resolvePath("下载/a.txt"));
         check("fs_resolve_sdcard", "/storage/emulated/0/Documents/b.md".equals(FsTools.resolvePath("/sdcard/Documents/b.md")), FsTools.resolvePath("/sdcard/Documents/b.md"));
         check("fs_sandbox_block_data", !FsTools.isInsideUserStorage("/data/data/com.termux/files"), "should block /data/data");
@@ -240,12 +240,27 @@ public final class V03CoreHarness {
         check("fs_protect_root_dirs", !FsTools.isDeletableSafe("/storage/emulated/0/Download")
                 && !FsTools.isDeletableSafe("/storage/emulated/0/DCIM")
                 && FsTools.isDeletableSafe("/storage/emulated/0/Download/tmp.txt"), "protected dirs");
-        check("sys_audit_block_su", FsTools.auditSysCmdRisk("su -c id").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("su -c id"));
-        check("sys_audit_block_ksud", FsTools.auditSysCmdRisk("ksud --version").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ksud --version"));
-        check("sys_audit_block_data_adb", FsTools.auditSysCmdRisk("ls /data/adb").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ls /data/adb"));
+        // Hard blocks (active even in default root_cmd=true & full_access!)
+        check("sys_audit_hard_block_mkfs", FsTools.auditSysCmdRisk("mkfs.ext4 /dev/block/sda1").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("mkfs.ext4 /dev/block/sda1"));
+        check("sys_audit_hard_block_fastboot", FsTools.auditSysCmdRisk("fastboot flash boot boot.img").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("fastboot flash boot boot.img"));
+        check("sys_audit_hard_block_reboot", FsTools.auditSysCmdRisk("reboot recovery").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("reboot recovery"));
+        check("sys_audit_hard_block_dd_dev", FsTools.auditSysCmdRisk("dd if=/dev/zero of=/dev/block/sda bs=4096").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("dd if=/dev/zero of=/dev/block/sda bs=4096"));
+        check("sys_audit_hard_block_rm_sys", FsTools.auditSysCmdRisk("rm -rf /system/bin").startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("rm -rf /system/bin"));
+        // Non-root downgrade mode still blocks su/ksud/data_adb
+        check("sys_audit_nonroot_block_su", FsTools.auditSysCmdRisk("su -c id", false).startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("su -c id", false));
+        check("sys_audit_nonroot_block_ksud", FsTools.auditSysCmdRisk("ksud --version", false).startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ksud --version", false));
+        check("sys_audit_nonroot_block_data_adb", FsTools.auditSysCmdRisk("ls /data/adb", false).startsWith("BLOCKED:"), FsTools.auditSysCmdRisk("ls /data/adb", false));
+        // Expanded read-only diagnostic whitelist (zero popup stall in auto_review)
         check("sys_audit_readonly_ok", "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("ls -la /storage/emulated/0/Download | head -n 5")),
                 FsTools.auditSysCmdRisk("ls -la /storage/emulated/0/Download | head -n 5"));
-        check("sys_audit_mutating_needs_approval", FsTools.auditSysCmdRisk("rm /storage/emulated/0/Download/a.txt").startsWith("NEEDS_APPROVAL:"),
+        check("sys_audit_readonly_net_diag", "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("ss -tunap | grep 443"))
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("logcat -d | tail -n 30"))
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("pm list packages | grep stepos"))
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("settings get global adb_enabled"))
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("dumpsys window windows | grep mCurrentFocus")), "");
+        check("sys_audit_mutating_needs_approval", FsTools.auditSysCmdRisk("rm /storage/emulated/0/Download/a.txt").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("settings put global foo 1").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("pm uninstall com.demo.app").startsWith("NEEDS_APPROVAL:"),
                 FsTools.auditSysCmdRisk("rm /storage/emulated/0/Download/a.txt"));
         check("sys_audit_redir_needs_approval", FsTools.auditSysCmdRisk("echo hi > /storage/emulated/0/Download/x.txt").startsWith("NEEDS_APPROVAL:"),
                 FsTools.auditSysCmdRisk("echo hi > /storage/emulated/0/Download/x.txt"));
@@ -266,9 +281,10 @@ public final class V03CoreHarness {
         check("perm_review_ro_cmd_allow", PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"df -h /storage/emulated/0\"}", false).action == PermissionGate.ACT_ALLOW, "");
         check("perm_review_mut_cmd_prompt", PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"mv a b\"}", false).action == PermissionGate.ACT_PROMPT, "");
         check("perm_review_del_prompt", PermissionGate.evaluatePolicy("auto_review", "fs_delete", "{\"path\":\"Download/a.txt\"}", false).action == PermissionGate.ACT_PROMPT, "");
-        // full_access mode: normal ops allowed, STILL hard-blocks su & protected paths!
+        // full_access mode: normal ops allowed, STILL hard-blocks destructive partition/flash & protected paths!
         check("perm_full_del_allow", PermissionGate.evaluatePolicy("full_access", "fs_delete", "{\"path\":\"Download/a.txt\"}", false).action == PermissionGate.ACT_ALLOW, "");
-        check("perm_full_still_blocks_su", PermissionGate.evaluatePolicy("full_access", "sys_cmd", "{\"cmd\":\"su -c id\"}", false).action == PermissionGate.ACT_DENY, "");
+        check("perm_full_still_blocks_destructive", PermissionGate.evaluatePolicy("full_access", "sys_cmd", "{\"cmd\":\"mkfs.ext4 /dev/block/sda\"}", false).action == PermissionGate.ACT_DENY
+                && PermissionGate.evaluatePolicy("full_access", "sys_cmd", "{\"cmd\":\"su -c id\"}", false, false).action == PermissionGate.ACT_DENY, "");
         check("perm_full_still_blocks_protected_dir", PermissionGate.evaluatePolicy("full_access", "fs_delete", "{\"path\":\"Download\"}", false).action == PermissionGate.ACT_DENY, "");
 
         // ---- 12. Dual Vision + Accessibility Node scoring & coord normalization ----
@@ -445,11 +461,11 @@ public final class V03CoreHarness {
         check("ai_review_cfg_fallback", rc1.enabled && rc1.isReady() && "reviewer-mini".equals(rc1.model)
                 && "https://api.example.com/v1/chat/completions".equals(AiReviewer.buildCompletionsUrl(rc1.baseUrl)), "");
         PermissionGate.PolicyResult prSys = PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"ls /storage/emulated/0\"}", false);
-        PermissionGate.PolicyResult prHard = PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"su -c id\"}", false);
+        PermissionGate.PolicyResult prHard = PermissionGate.evaluatePolicy("auto_review", "sys_cmd", "{\"cmd\":\"mkfs.ext4 /dev/block/sda\"}", false);
         PermissionGate.PolicyResult prTap = PermissionGate.evaluatePolicy("auto_review", "vs_tap", "{\"text\":\"确认\"}", false);
         PermissionGate.PolicyResult prShWrite = PermissionGate.evaluatePolicy("auto_review", "fs_write", "{\"path\":\"tmp/run.sh\",\"content\":\"#!/bin/sh\\necho hi\"}", false);
         check("ai_review_scope_high_risk", AiReviewer.shouldUseAiReview("auto_review", aiCfg, "sys_cmd", "{\"cmd\":\"ls\"}", prSys)
-                && !AiReviewer.shouldUseAiReview("auto_review", aiCfg, "sys_cmd", "{\"cmd\":\"su -c id\"}", prHard)
+                && !AiReviewer.shouldUseAiReview("auto_review", aiCfg, "sys_cmd", "{\"cmd\":\"mkfs.ext4 /dev/block/sda\"}", prHard)
                 && !AiReviewer.shouldUseAiReview("auto_review", aiCfg, "vs_tap", "{\"text\":\"确认\"}", prTap)
                 && AiReviewer.shouldUseAiReview("auto_review", aiCfg, "fs_write", "{\"path\":\"tmp/run.sh\",\"content\":\"#!/bin/sh\\necho hi\"}", prShWrite), "");
         aiCfg.put(Store.K_AI_REVIEW_SCOPE, AiReviewer.SCOPE_ALL_MUTATING);
@@ -551,6 +567,342 @@ public final class V03CoreHarness {
                 && RealScreenPolicy.shouldSuppressAutoYank(false, false, "com.tencent.mm", "com.tencent.mm")
                 && RealScreenPolicy.shouldSuppressAutoYank(1000L, "com.tencent.mm", "com.tencent.mm")
                 && !RealScreenPolicy.shouldSuppressAutoYank(false, false, "com.tencent.mm", "com.stepos.ailauncher"), "");
+
+        // ---- 25. Root+Termux CLI, Anti-Termux-GUI Guard & NetCapture Engine ----
+        check("store_root_cmd_default_false", !Store.bool(def, Store.K_ROOT_CMD, true)
+                && !Store.isRootCmd(def), def.optString(Store.K_ROOT_CMD));
+        String privEnv = SuExec.buildPrivilegedEnvPrefix();
+        check("su_priv_env_has_termux_and_ksu", privEnv.contains("/data/data/com.termux/files/usr/bin")
+                && privEnv.contains("/data/data/com.termux/files/usr/lib")
+                && privEnv.contains("/data/adb/ksu/bin"), privEnv);
+
+        check("terminal_app_detect", VsCmd.isTerminalApp("Termux")
+                && VsCmd.isTerminalApp("com.termux")
+                && VsCmd.isTerminalApp("终端")
+                && !VsCmd.isTerminalApp("微信")
+                && !VsCmd.isTerminalApp("com.tencent.mm"), "");
+        String termBlock = ChatRelay.execTool(ctx, "vs_open", "{\"app\":\"Termux\"}", "帮我抓一下包", "sid-t1", "custom_relay");
+        check("vs_open_blocks_termux_gui", termBlock.contains("\"ok\":false")
+                && termBlock.contains("\"redirect_tool\":\"sys_cmd\"")
+                && termBlock.contains("net_capture"), termBlock);
+
+        check("direct_cmd_cap_net", ChatRelay.isDirectCommand("/cap")
+                && ChatRelay.isDirectCommand("/cap 10 port 443")
+                && ChatRelay.isDirectCommand("/net connections"), "");
+        check("ability_accepts_net_capture", AbilityGate.isCustomToolName("net_capture"), "");
+        check("audit_net_capture_meta", "net".equals(AuditStore.toolCategory("net_capture"))
+                && AuditStore.isCommandTool("net_capture")
+                && "net:capture".equals(AuditStore.extractCommandBin("net_capture", "{\"action\":\"capture\"}")), "");
+
+        check("perm_net_capture_policies",
+                PermissionGate.evaluatePolicy("ask", "net_capture", "{\"action\":\"connections\"}", false).action == PermissionGate.ACT_PROMPT
+                && PermissionGate.evaluatePolicy("ask", "net_capture", "{\"action\":\"inspect\"}", false).action == PermissionGate.ACT_PROMPT
+                && PermissionGate.evaluatePolicy("ask", "net_capture", "{\"action\":\"status\"}", false).action == PermissionGate.ACT_ALLOW
+                && PermissionGate.evaluatePolicy("ask", "net_capture", "{\"action\":\"capture\"}", false).action == PermissionGate.ACT_PROMPT
+                && PermissionGate.evaluatePolicy("auto_review", "net_capture", "{\"action\":\"capture\",\"filter\":\"port 443\"}", false).action == PermissionGate.ACT_ALLOW
+                && PermissionGate.evaluatePolicy("auto_review", "net_capture", "{\"action\":\"capture\",\"filter\":\"port 443\",\"full_payload\":true}", false).action == PermissionGate.ACT_PROMPT
+                && PermissionGate.evaluatePolicy("full_access", "net_capture", "{\"action\":\"capture\",\"iface\":\"bad;rm\"}", false).action == PermissionGate.ACT_DENY, "");
+
+        String tdCmd = NetCapture.buildTcpdumpCommand("/data/data/com.termux/files/usr/bin/tcpdump", "wlan0", 200, 256,
+                "/storage/emulated/0/LLM/captures/cap_test.pcap", "port 443 or port 53");
+        check("net_cap_cmd_safe_quoted", tdCmd.contains("'/data/data/com.termux/files/usr/bin/tcpdump'")
+                && tdCmd.contains("-i 'wlan0'")
+                && tdCmd.contains("-c 200")
+                && tdCmd.contains("-- 'port 443 or port 53'"), tdCmd);
+        check("net_cap_expand_dns",
+                "(port 443 or port 80) or udp port 53".equals(NetCapture.expandFilterWithDns("port 443 or port 80"))
+                && "port 443 or port 53".equals(NetCapture.expandFilterWithDns("port 443 or port 53"))
+                && "host 1.1.1.1 and port 443".equals(NetCapture.expandFilterWithDns("host 1.1.1.1 and port 443"))
+                && "".equals(NetCapture.expandFilterWithDns("")),
+                NetCapture.expandFilterWithDns("port 443 or port 80"));
+
+        String sampleTcpdump = ""
+                + "1734812345.100001 IP 192.0.2.10.51234 > 198.51.100.53.53: UDP, length 32 A? api.example.com. (32)\n"
+                + "1734812345.200002 IP 192.0.2.10.51235 > 203.0.113.80.443: tcp 120\n"
+                + "1734812345.250003 IP 203.0.113.80.443 > 192.0.2.10.51235: tcp 900\n"
+                + "1734812345.300004 IP 192.0.2.10.51236 > 203.0.113.81.80: tcp 80\n"
+                + "Host: demo.example.com\n"
+                + "GET /v1/ping HTTP/1.1\n";
+        JSONObject parsedNetCap = NetCapture.parseTcpdumpSummary(sampleTcpdump, 20, true);
+        check("net_cap_parse_summary", parsedNetCap.optBoolean("ok", false)
+                && parsedNetCap.optInt("total_packets") == 4
+                && parsedNetCap.getJSONObject("protocols").optInt("DNS") == 1
+                && parsedNetCap.getJSONObject("protocols").optInt("TLS/443") == 2
+                && parsedNetCap.getJSONObject("protocols").optInt("HTTP/80") == 1
+                && parsedNetCap.getJSONArray("dns_queries").length() == 1
+                && "api.example.com".equals(parsedNetCap.getJSONArray("dns_queries").optString(0))
+                && parsedNetCap.getJSONArray("http_requests").length() == 1
+                && parsedNetCap.getJSONArray("http_requests").optString(0).contains("GET /v1/ping")
+                && parsedNetCap.getJSONArray("top_endpoints").length() >= 2, parsedNetCap.toString());
+
+        String lblCap = OfficialAutoBridge.resolveOfficialToolLabel("nodes",
+                "{\"action\":\"invoke\",\"invokeCommand\":\"stepclaw.exec\",\"invokeParamsJson\":\"{\\\"command\\\":[\\\"python3\\\",\\\"/root/.openclaw/workspace/.amoo_tool.py\\\",\\\"net_capture\\\",\\\"{\\\\\\\"action\\\\\\\":\\\\\\\"capture\\\\\\\",\\\\\\\"filter\\\\\\\":\\\\\\\"port 443\\\\\\\"}\\\"]}\"}");
+        check("official_lbl_bridge_net_capture", "网络抓包与分析 · capture port 443".equals(lblCap), String.valueOf(lblCap));
+        String augGuide = OfficialAutoBridge.buildOfficialCapabilityGuide(true, true);
+        check("official_guide_mentions_net_capture_and_no_termux",
+                augGuide.contains("net_capture") && augGuide.contains("Termux") && augGuide.contains("严禁"), "");
+
+        // ---- 26. Harness Efficiency: blank-frame grid, Act-then-Observe, parallel-safe tools & crop zoom ----
+        int[] solidWhite = new int[20];
+        java.util.Arrays.fill(solidWhite, 0xFFFFFFFF);
+        check("harness_blank_grid_solid_true", VsScreen.isLikelyBlankGrid(solidWhite, 0xFFFFFFFF), "");
+        int[] webviewWithHeader = new int[20];
+        java.util.Arrays.fill(webviewWithHeader, 0xFFFFFFFF);
+        for (int i = 0; i < 6; i++) webviewWithHeader[i] = 0xFF3366CC;
+        check("harness_blank_grid_webview_false", !VsScreen.isLikelyBlankGrid(webviewWithHeader, 0xFFFFFFFF), "");
+
+        check("harness_parallel_safe_tools",
+                ChatRelay.isParallelSafeTool("kb_read", "{\"path\":\"a\"}")
+                && ChatRelay.isParallelSafeTool("fs_list", "{}")
+                && !ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"start\"}")
+                && ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"status\"}")
+                && !ChatRelay.isParallelSafeTool("net_capture", "{\"action\":\"capture\"}")
+                && !ChatRelay.isParallelSafeTool("vs_tap", "{\"fx\":0.5,\"fy\":0.5}")
+                && !ChatRelay.isParallelSafeTool("fs_write", "{\"path\":\"a\"}"), "");
+
+        check("harness_auto_observe_policy",
+                ChatRelay.shouldAutoObserve("vs_tap", "{\"fx\":0.2,\"fy\":0.2}", "{\"ok\":true}")
+                && ChatRelay.shouldAutoObserve("vs_open", "{\"app\":\"demo\"}", "{\"ok\":true}")
+                && ChatRelay.shouldAutoObserve("vs_swipe", "{}", "{\"ok\":true}")
+                && !ChatRelay.shouldAutoObserve("vs_tap", "{\"fx\":0.2,\"observe\":false}", "{\"ok\":true}")
+                && !ChatRelay.shouldAutoObserve("vs_tap", "{}", "{\"ok\":false}")
+                && !ChatRelay.shouldAutoObserve("kb_read", "{}", "{\"ok\":true}"), "");
+
+        int[] cr = ChatRelay.normalizeCropRect(0.0, 0.12, 0.72, 0.42, 1200, 2670);
+        check("harness_crop_rect_valid",
+                cr != null && cr[0] == 0 && cr[2] == 864 && cr[1] >= 320 && cr[3] >= 800,
+                cr == null ? "null" : java.util.Arrays.toString(cr));
+        check("harness_crop_rect_rejects_full_and_tiny",
+                ChatRelay.normalizeCropRect(0.0, 0.0, 1.0, 1.0, 1200, 2670) == null
+                && ChatRelay.normalizeCropRect(0.1, 0.1, 0.12, 0.12, 1200, 2670) == null
+                && ChatRelay.normalizeCropRect(Double.NaN, 0.1, 0.5, 0.5, 1200, 2670) == null, "");
+
+        check("su_persistent_safe_filter",
+                SuExec.isPersistentSafe("/system/bin/am stack list")
+                && SuExec.isPersistentSafe("ls -la /storage/emulated/0")
+                && !SuExec.isPersistentSafe("nohup tcpdump &")
+                && !SuExec.isPersistentSafe("sleep 10 &")
+                && !SuExec.isPersistentSafe("echo bye; exit 0")
+                && !SuExec.isPersistentSafe(""), "");
+
+        check("round_think_fast_none_and_fallback",
+                "max".equals(ChatRelay.resolveRoundThinkLevel("max", true, 0, 0))
+                && "off".equals(ChatRelay.resolveRoundThinkLevel("max", true, 1, 0))
+                && "off".equals(ChatRelay.resolveRoundThinkLevel("low", true, 2, 0))
+                && "low".equals(ChatRelay.resolveRoundThinkLevel("max", true, 1, 1))
+                && "max".equals(ChatRelay.resolveRoundThinkLevel("max", false, -1, 0))
+                && "follow".equals(ChatRelay.resolveRoundThinkLevel("follow", true, 2, 0)), "");
+
+        // ---- 27. ShopSearch (deep-links, image search components, routing, permissions, labels) ----
+        check("shop_platform_normalize",
+                "taobao".equals(ShopSearch.normalizePlatform("淘宝"))
+                && "jd".equals(ShopSearch.normalizePlatform("京东"))
+                && "pdd".equals(ShopSearch.normalizePlatform("拼多多"))
+                && "xianyu".equals(ShopSearch.normalizePlatform("闲鱼"))
+                && "1688".equals(ShopSearch.normalizePlatform("1688"))
+                && "com.taobao.taobao".equals(ShopSearch.packageForPlatform("taobao"))
+                && "com.jingdong.app.mall".equals(ShopSearch.packageForPlatform("jd")), "");
+        check("shop_deep_links",
+                ShopSearch.buildSearchDeepLink("taobao", "蓝牙耳机").startsWith("taobao://s.taobao.com/search?q=")
+                && ShopSearch.buildSearchDeepLink("jd", "键盘").startsWith("openapp.jdmobile://virtual?params=")
+                && ShopSearch.buildSearchDeepLink("pdd", "杯子").startsWith("pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=")
+                && ShopSearch.buildSearchDeepLink("xianyu", "显卡").startsWith("fleamarket://search?keyword="), "");
+        check("shop_image_components",
+                ShopSearch.imageSearchComponent("taobao").contains("IrpActivity")
+                && ShopSearch.imageSearchComponent("jd").contains("PhotoBuyActivity")
+                && "".equals(ShopSearch.resolveBestImagePath("", "", false))
+                && ShopSearch.isIgnoredTempImageName("shop_12345.jpg")
+                && ShopSearch.isIgnoredTempImageName("ask_img.jpg")
+                && ShopSearch.isIgnoredTempImageName("vs-s1-99.jpg")
+                && !ShopSearch.isIgnoredTempImageName("f-123-abc_dragon.jpg"), "");
+        check("shop_mode_resolution",
+                "image".equals(ShopSearch.resolveImageSearchMode("", "", true))
+                && "text".equals(ShopSearch.resolveImageSearchMode("", "耳机", true))
+                && "image".equals(ShopSearch.resolveImageSearchMode("image", "耳机", true)), "");
+        check("shop_routing_perms_audit",
+                AbilityGate.isCustomToolName("shop_search")
+                && "shop".equals(AuditStore.toolCategory("shop_search"))
+                && PermissionGate.evaluatePolicy("auto_review", "shop_search", "{\"platform\":\"taobao\"}", false).action == PermissionGate.ACT_ALLOW
+                && ChatRelay.isDirectCommand("/shop")
+                && ChatRelay.isDirectCommand("/shop taobao 耳机")
+                && ChatRelay.shouldAutoObserve("shop_search", "{\"platform\":\"taobao\"}", "{\"ok\":true}")
+                && OfficialAutoBridge.buildOfficialCapabilityGuide(true, true).contains("shop_search"), "");
+
+        // ---- 28. ShopCompare (3-VD slot allocation, JSON parsing, price sort, isolation, Markdown) ----
+        java.util.List<String> cmpPlats = ShopCompare.parsePlatforms(new JSONObject());
+        java.util.Map<String, Integer> cmpSlots = ShopCompare.allocatePlatformSlots(cmpPlats);
+        check("shop_compare_slot_isolation",
+                cmpPlats.size() == 3
+                && cmpSlots.get("taobao") == 1
+                && cmpSlots.get("jd") == 2
+                && cmpSlots.get("pdd") == 3
+                && ShopSearch.isDirectImageSearchReliable("taobao")
+                && !ShopSearch.isDirectImageSearchReliable("jd")
+                && !ShopSearch.isDirectImageSearchReliable("pdd"), cmpSlots.toString());
+
+        JSONObject parsedTb = ShopCompare.parseSubAgentResultJson(
+                "```json\n{\"ok\":true,\"page_state\":\"results\",\"items\":[{\"title\":\"耳机A\",\"price\":\"¥69.90\",\"sales\":\"1万+\"}]}\n```",
+                "taobao", "淘宝", 1, 20, "text_search", 4200L, 1, 5);
+        JSONObject parsedPdd = ShopCompare.parseSubAgentResultJson(
+                "{\"ok\":true,\"page_state\":\"results\",\"items\":[{\"title\":\"耳机B\",\"price\":34.9,\"promo\":\"百亿补贴\"}]}",
+                "pdd", "拼多多", 3, 22, "text_search", 3800L, 1, 5);
+        JSONObject parsedJdBlocked = ShopCompare.parseSubAgentResultJson(
+                "{\"ok\":false,\"blocked\":\"login_or_captcha\",\"reason\":\"需要登录\"}",
+                "jd", "京东", 2, 21, "text_search", 3100L, 1, 5);
+        JSONObject parsedJdGuess = ShopCompare.parseSubAgentResultJson(
+                "{\"ok\":true,\"page_state\":\"results\",\"items\":[{\"title\":\"推荐耳机\",\"price\":12.5,\"match_type\":\"guess_you_like\"}],\"note\":\"暂无同款\"}",
+                "jd", "京东", 2, 21, "text_search", 3900L, 1, 5);
+        check("shop_compare_parse_and_block",
+                parsedTb.optBoolean("ok")
+                && Math.abs(parsedTb.optJSONArray("items").optJSONObject(0).optDouble("price", -1.0) - 69.9) < 0.01
+                && !parsedJdBlocked.optBoolean("ok")
+                && "login_or_captcha".equals(parsedJdBlocked.optString("blocked")), parsedJdBlocked.toString());
+
+        java.util.List<JSONObject> cmpList = new java.util.ArrayList<JSONObject>();
+        cmpList.add(parsedTb); cmpList.add(parsedJdGuess); cmpList.add(parsedPdd);
+        JSONObject mergedCmp = ShopCompare.mergeAndSortComparison("text", "蓝牙耳机", "", cmpList, 4500L, false);
+        check("shop_compare_merge_sort_speedup",
+                mergedCmp.optBoolean("ok")
+                && mergedCmp.optInt("succeeded_platforms") == 3
+                && mergedCmp.optInt("total_items") == 3
+                && Math.abs(mergedCmp.optJSONObject("lowest_item").optDouble("price", -1.0) - 34.9) < 0.01
+                && "pdd".equals(mergedCmp.optJSONObject("lowest_item").optString("platform"))
+                && mergedCmp.optString("parallel_speedup").startsWith("2."), mergedCmp.optString("parallel_speedup"));
+        String mdCmp = ShopCompare.formatMarkdownReport(mergedCmp.toString());
+        check("shop_compare_markdown_and_routing",
+                mdCmp.contains("拼多多") && mdCmp.contains("猜你喜欢")
+                && AbilityGate.isCustomToolName("shop_compare")
+                && "shop".equals(AuditStore.toolCategory("shop_compare"))
+                && ChatRelay.isDirectCommand("/compare 蓝牙耳机")
+                && ChatRelay.isDirectCommand("/compare")
+                && ChatRelay.isDirectCommand("/pull")
+                && AbilityGate.isCustomToolName("vs_pull_to_real")
+                && PermissionGate.evaluatePolicy("auto_review", "vs_pull_to_real", "{\"slot\":1}", false).action == PermissionGate.ACT_ALLOW
+                && PermissionGate.evaluatePolicy("auto_review", "shop_compare", "{\"query\":\"耳机\"}", false).action == PermissionGate.ACT_ALLOW, "");
+
+        // ---- ExploreTracker cold-start discovery, page diff / stagnation, trail pruning & region bounds ----
+        java.util.List<ExploreTracker.AppEntry> mockApps = new java.util.ArrayList<ExploreTracker.AppEntry>();
+        mockApps.add(new ExploreTracker.AppEntry("设置", "com.android.settings"));
+        mockApps.add(new ExploreTracker.AppEntry("微信", "com.tencent.mm"));
+        mockApps.add(new ExploreTracker.AppEntry("今日校园", "com.wisedu.cpdaily"));
+        mockApps.add(new ExploreTracker.AppEntry("WakeUp课程表", "com.suda.yzune.wakeupschedule"));
+        mockApps.add(new ExploreTracker.AppEntry("学习通", "com.chaoxing.mobile"));
+        mockApps.add(new ExploreTracker.AppEntry("高德地图", "com.autonavi.minimap"));
+        java.util.List<ExploreTracker.RankedApp> rankedCourse = ExploreTracker.rankCandidateApps(mockApps, "查一下下周课表");
+        check("coldstart_rank_course_apps",
+                rankedCourse.size() >= 4
+                && "WakeUp课程表".equals(rankedCourse.get(0).label)
+                && rankedCourse.get(0).score > rankedCourse.get(1).score
+                && ("今日校园".equals(rankedCourse.get(1).label) || "学习通".equals(rankedCourse.get(1).label))
+                && rankedCourse.get(rankedCourse.size() - 1).label.equals("微信"),
+                rankedCourse.isEmpty() ? "empty" : (rankedCourse.get(0).label + ":" + rankedCourse.get(0).score));
+        java.util.List<ExploreTracker.RankedApp> rankedAll = ExploreTracker.rankCandidateApps(mockApps, "");
+        check("coldstart_rank_empty_query_returns_all", rankedAll.size() == mockApps.size(), String.valueOf(rankedAll.size()));
+
+        ExploreTracker.ScreenState loadingSt = ExploreTracker.analyzeDump(
+                "{\"ok\":true,\"nodes\":[{\"text\":\"正在加载中...\",\"clickable\":false,\"bounds\":[100,200,400,260]}]}");
+        check("coldstart_detect_loading_state", loadingSt.isLoading && !loadingSt.isTimetableLike, loadingSt.fingerprint);
+
+        ExploreTracker.ScreenState ttSt = ExploreTracker.analyzeDump(
+                "{\"ok\":true,\"nodes\":["
+                + "{\"text\":\"第17周 课表\",\"clickable\":true,\"bounds\":[200,80,700,150]},"
+                + "{\"text\":\"周一\",\"clickable\":false,\"bounds\":[100,180,220,240]},"
+                + "{\"text\":\"周二\",\"clickable\":false,\"bounds\":[240,180,360,240]},"
+                + "{\"text\":\"高等数学\",\"clickable\":true,\"bounds\":[100,260,220,420]},"
+                + "{\"text\":\"放大\",\"clickable\":true,\"bounds\":[820,80,960,150]}"
+                + "]}");
+        check("coldstart_detect_timetable_and_week",
+                !ttSt.isLoading && ttSt.isTimetableLike && ttSt.weekHint.contains("第17周"),
+                ttSt.weekHint + "/" + ttSt.fingerprint);
+
+        ExploreTracker.clearAll();
+        ExploreTracker.ScreenState homeSt = ExploreTracker.analyzeDump(
+                "{\"ok\":true,\"nodes\":["
+                + "{\"text\":\"首页\",\"clickable\":true,\"bounds\":[0,2200,300,2400]},"
+                + "{\"text\":\"服务\",\"clickable\":true,\"bounds\":[300,2200,600,2400]},"
+                + "{\"text\":\"我的\",\"clickable\":true,\"bounds\":[600,2200,900,2400]}"
+                + "]}");
+        ExploreTracker.DiffOutcome dOpen = ExploreTracker.recordAndEvaluate(1, "com.wisedu.cpdaily", "vs_open", "今日校园", -1, -1, "", homeSt);
+        ExploreTracker.DiffOutcome dStuck1 = ExploreTracker.recordAndEvaluate(1, "com.wisedu.cpdaily", "vs_tap", "课表", 0.5, 0.5, homeSt.fingerprint, homeSt);
+        ExploreTracker.DiffOutcome dStuck2 = ExploreTracker.recordAndEvaluate(1, "com.wisedu.cpdaily", "vs_tap", "课表", 0.5, 0.5, homeSt.fingerprint, homeSt);
+        ExploreTracker.DiffOutcome dMoved = ExploreTracker.recordAndEvaluate(1, "com.wisedu.cpdaily", "vs_tap", "服务", 0.4, 0.9, homeSt.fingerprint, ttSt);
+        check("coldstart_diff_stagnation_and_recovery",
+                dOpen.pageChanged && dOpen.stagnantStreak == 0
+                && !dStuck1.pageChanged && dStuck1.stagnantStreak == 1 && dStuck1.recoveryHint.isEmpty()
+                && !dStuck2.pageChanged && dStuck2.stagnantStreak == 2 && dStuck2.recoveryHint.contains("连续 2 步未变化")
+                && dMoved.pageChanged && dMoved.stagnantStreak == 0 && dMoved.isTimetableLike && dMoved.recoveryHint.contains("第17周"),
+                dStuck2.recoveryHint + " | " + dMoved.recoveryHint);
+
+        java.util.List<ExploreTracker.TrailStep> rawTrail = new java.util.ArrayList<ExploreTracker.TrailStep>();
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_open", "今日校园", -1, -1, true));
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_tap", "广告", 0.5, 0.2, false));
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_tap", "错误入口", 0.2, 0.4, true));
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_key", "back", -1, -1, true));
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_tap", "服务", 0.4, 0.9, true));
+        rawTrail.add(new ExploreTracker.TrailStep("com.wisedu.cpdaily", "vs_tap", "课表查询", 0.3, 0.5, true));
+        JSONArray cleanTrail = ExploreTracker.pruneTrail(rawTrail);
+        check("coldstart_prune_trail_strips_noop_and_backtrack",
+                cleanTrail.length() == 3
+                && "今日校园".equals(cleanTrail.getJSONObject(0).optString("target"))
+                && "服务".equals(cleanTrail.getJSONObject(1).optString("target"))
+                && "课表查询".equals(cleanTrail.getJSONObject(2).optString("target")),
+                cleanTrail.toString());
+        ExploreTracker.clearAll();
+
+        float[] rFull = ChatRelay.resolveRegionBounds("full");
+        float[] rTop = ChatRelay.resolveRegionBounds("top");
+        float[] rMid = ChatRelay.resolveRegionBounds("middle");
+        float[] rBot = ChatRelay.resolveRegionBounds("bottom");
+        check("vision_region_bounds_exact",
+                Math.abs(rFull[0] - 0.0f) < 0.001f && Math.abs(rFull[1] - 1.0f) < 0.001f
+                && Math.abs(rTop[0] - 0.0f) < 0.001f && Math.abs(rTop[1] - 0.58f) < 0.001f
+                && Math.abs(rMid[0] - 0.22f) < 0.001f && Math.abs(rMid[1] - 0.78f) < 0.001f
+                && Math.abs(rBot[0] - 0.42f) < 0.001f && Math.abs(rBot[1] - 1.0f) < 0.001f, "");
+
+        check("perm_vs_apps_read_allow",
+                PermissionGate.RISK_READ.equals(PermissionGate.classifyTool("vs_apps"))
+                && PermissionGate.evaluatePolicy("ask", "vs_apps", "{\"query\":\"课表\"}", false).action == PermissionGate.ACT_ALLOW, "");
+
+        // ---- Review-fix regression assertions ----
+        check("su_persistent_bg_ampersand",
+                !SuExec.isPersistentSafe("sleep 1 & echo hi") && !SuExec.isPersistentSafe("nohup x &")
+                && SuExec.isPersistentSafe("ls /storage/emulated/0/Download && echo done")
+                && SuExec.isPersistentSafe("cmd 2>&1 | head -5")
+                && SuExec.hasBackgroundAmpersand("sleep 1 & echo hi") && !SuExec.hasBackgroundAmpersand("a && b"), "");
+
+        check("sys_audit_root_hardening",
+                FsTools.auditSysCmdRisk("awk 'BEGIN{system(\"id\")}'").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("sed '1e id' /tmp/x").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("sed 's/a/b/w /tmp/out' /tmp/x").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("env id").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("wm density 320").startsWith("NEEDS_APPROVAL:")
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("wm size"))
+                && "SAFE_READONLY".equals(FsTools.auditSysCmdRisk("sed -n 1,5p /tmp/x"))
+                && FsTools.auditSysCmdRisk("tcpdump -r /tmp/a.pcap -z /tmp/z.sh").startsWith("NEEDS_APPROVAL:")
+                && FsTools.auditSysCmdRisk("cat /data/data/com.stepos.ailauncher/files/relay_history.json").startsWith("BLOCKED:")
+                && FsTools.auditSysCmdRisk("ls /data/adb", true).startsWith("BLOCKED:")
+                && FsTools.auditSysCmdRisk("/system/bin/reboot").startsWith("BLOCKED:")
+                && FsTools.auditSysCmdRisk("busybox reboot").startsWith("BLOCKED:")
+                && FsTools.auditSysCmdRisk("/system/bin/rm -rf /data").startsWith("BLOCKED:")
+                && FsTools.auditSysCmdRisk("busybox rm -rf /system").startsWith("BLOCKED:"), "");
+
+        check("netcap_kill_validated",
+                NetCapture.killActiveTcpdumpCmd("/x/pid").contains("case \"$TPID\" in ''|*[!0-9]*)")
+                && NetCapture.killActiveTcpdumpCmd("/x/pid").contains("/proc/$TPID/cmdline")
+                && NetCapture.killActiveTcpdumpCmd("/x/pid").contains("*tcpdump*"), "");
+
+        java.util.Map<String, Integer> idleSlotsMap = ShopCompare.allocatePlatformSlots(
+                java.util.Arrays.asList("taobao", "jd", "pdd"), java.util.Arrays.asList(2, 3, 4));
+        check("shop_compare_idle_slots_only",
+                idleSlotsMap.size() == 3
+                && new java.util.HashSet<Integer>(idleSlotsMap.values()).size() == 3
+                && idleSlotsMap.values().containsAll(java.util.Arrays.asList(2, 3, 4))
+                && ShopCompare.allocatePlatformSlots(java.util.Arrays.asList("taobao", "jd", "pdd"),
+                        java.util.Arrays.asList(1, 2)).size() == 2, idleSlotsMap.toString());
+
+        check("vs_cmd_risky_retry_target",
+                VsCmd.isRiskyRetryTarget("立即购买", "") && VsCmd.isRiskyRetryTarget("", "提交订单")
+                && VsCmd.isRiskyRetryTarget("Confirm", "") && !VsCmd.isRiskyRetryTarget("教务入口2", "按钮"), "");
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

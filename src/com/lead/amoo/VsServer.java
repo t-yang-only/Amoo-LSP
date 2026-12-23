@@ -2,6 +2,7 @@ package com.lead.amoo;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONArray;
@@ -239,7 +240,11 @@ final class VsServer {
                 try { jb = new JSONObject(body); } catch (Throwable ignore) { }
             }
             if ("/vs/tool".equals(path)) {
-                s.setSoTimeout(180000);
+                boolean isDraw = jb != null && "vs_draw".equals(arg(p, jb, "name"));
+                boolean isCmp = jb != null && "shop_compare".equals(arg(p, jb, "name"));
+                s.setSoTimeout(isDraw ? 310000 : (isCmp ? 200000 : 180000));
+            } else if ("/vs/shop/compare".equals(path)) {
+                s.setSoTimeout(200000);
             }
             respond(s, 200, route(ctx, path, p, jb));
         } catch (Throwable t) {
@@ -306,6 +311,59 @@ final class VsServer {
         o.flush();
     }
 
+    private interface DirectExec {
+        String run();
+    }
+
+    /**
+     * Direct /vs/* endpoints that invoke privileged tools must obey the same PermissionGate policy
+     * and always write the same AuditStore action log as in-chat tool calls (denied, failed or ok).
+     */
+    private static String runGatedDirect(Context ctx, String toolName, String argsJson, DirectExec exec) {
+        long t0 = SystemClock.uptimeMillis();
+        String scriptBody = toolName;
+        try { scriptBody = AiReviewer.extractExecutionScript(toolName, argsJson); } catch (Throwable ignore) { }
+        String denied;
+        try {
+            denied = PermissionGate.checkOrPrompt(ctx, toolName, argsJson, "", "vs-direct", "vs_direct");
+        } catch (Throwable gateErr) {
+            // fail-closed: a broken gate must never let privileged tools run unaudited
+            denied = "{\"ok\":false,\"denied\":true,\"error\":\"权限门禁异常，已拒绝执行："
+                    + VsScreen.esc(String.valueOf(gateErr)) + "\"}";
+        }
+        if (denied != null) {
+            AuditStore.recordAction(ctx, "vs_direct", "vs-direct", "vs_direct", toolName, argsJson,
+                    scriptBody, "", false, 1, SystemClock.uptimeMillis() - t0, cut(denied, 300));
+            return denied;
+        }
+        boolean ok = false;
+        int exitCode = 0;
+        String out;
+        try {
+            out = exec.run();
+            ok = out != null && !out.contains("\"ok\":false");
+            try {
+                JSONObject oj = new JSONObject(out == null ? "{}" : out);
+                exitCode = oj.optInt("exitCode", ok ? 0 : 1);
+            } catch (Throwable ignore) {
+                exitCode = ok ? 0 : 1;
+            }
+        } catch (Throwable t) {
+            out = "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            exitCode = 1;
+        }
+        try {
+            AuditStore.recordAction(ctx, "vs_direct", "vs-direct", "vs_direct", toolName, argsJson,
+                    scriptBody, "", ok, exitCode, SystemClock.uptimeMillis() - t0, cut(out, 300));
+        } catch (Throwable ignore) { }
+        return out;
+    }
+
+    private static String cut(String s, int n) {
+        if (s == null) return "";
+        return s.length() > n ? s.substring(0, n) + "..." : s;
+    }
+
     private static String arg(Map<String, String> p, JSONObject jb, String k) {
         if (jb != null && jb.has(k) && !jb.isNull(k)) return jb.optString(k, "");
         String v = p.get(k);
@@ -348,6 +406,7 @@ final class VsServer {
         if ("/vs/ping".equals(path)) return "{\"ok\":true,\"server\":true,\"build\":\"amoo-vs-0.4\",\"port\":" + port + ",\"slots\":" + VsScreen.slotCount() + "}";
         if ("/vs/status".equals(path)) return VsScreen.status(slot);
         if ("/vs/list".equals(path)) return VsScreen.listJson();
+        if ("/vs/apps".equals(path)) return VsCmd.listApps(ctx, arg(p, jb, "query"));
 
         // Unified tool dispatch + schema export for official auto bridge & VsMcpService
         if ("/vs/tools".equals(path)) return ChatRelay.exportToolsCatalogJson(ctx);
@@ -384,14 +443,90 @@ final class VsServer {
 
         // ---- Direct Local Filesystem & System CLI Tools (Zero Virtual Display!) ----
         if ("/vs/fs/list".equals(path)) return FsTools.list(arg(p, jb, "path"), argBool(p, jb, "recursive", false), argInt(p, jb, "max_depth", 2), argInt(p, jb, "limit", 120));
-        if ("/vs/fs/move".equals(path)) return FsTools.move(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
-        if ("/vs/fs/copy".equals(path)) return FsTools.copy(ctx, arg(p, jb, "from"), arg(p, jb, "to"), argBool(p, jb, "overwrite", false));
-        if ("/vs/fs/mkdir".equals(path)) return FsTools.mkdir(arg(p, jb, "path"));
-        if ("/vs/fs/delete".equals(path)) return FsTools.delete(ctx, arg(p, jb, "path"), argBool(p, jb, "recursive", false));
+        if ("/vs/fs/move".equals(path)) {
+            final String fFrom = arg(p, jb, "from"), fTo = arg(p, jb, "to");
+            final boolean fOw = argBool(p, jb, "overwrite", false);
+            JSONObject oa = new JSONObject(); try { oa.put("from", fFrom); oa.put("to", fTo); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_move", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.move(ctx, fFrom, fTo, fOw); } });
+        }
+        if ("/vs/fs/copy".equals(path)) {
+            final String fFrom = arg(p, jb, "from"), fTo = arg(p, jb, "to");
+            final boolean fOw = argBool(p, jb, "overwrite", false);
+            JSONObject oa = new JSONObject(); try { oa.put("from", fFrom); oa.put("to", fTo); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_copy", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.copy(ctx, fFrom, fTo, fOw); } });
+        }
+        if ("/vs/fs/mkdir".equals(path)) {
+            final String fPath = arg(p, jb, "path");
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_mkdir", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.mkdir(fPath); } });
+        }
+        if ("/vs/fs/delete".equals(path)) {
+            final String fPath = arg(p, jb, "path"); final boolean fRec = argBool(p, jb, "recursive", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); oa.put("recursive", fRec); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_delete", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.delete(ctx, fPath, fRec); } });
+        }
         if ("/vs/fs/read".equals(path)) return FsTools.read(arg(p, jb, "path"), argInt(p, jb, "max_chars", 32000));
-        if ("/vs/fs/write".equals(path)) return FsTools.write(ctx, arg(p, jb, "path"), arg(p, jb, "content"), argBool(p, jb, "append", false));
+        if ("/vs/fs/write".equals(path)) {
+            final String fPath = arg(p, jb, "path"), fContent = arg(p, jb, "content"); final boolean fApp = argBool(p, jb, "append", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "fs_write", oa.toString(), new DirectExec() { @Override public String run() { return FsTools.write(ctx, fPath, fContent, fApp); } });
+        }
         if ("/vs/fs/search".equals(path)) return FsTools.search(arg(p, jb, "query"), arg(p, jb, "dir"), arg(p, jb, "type"), argInt(p, jb, "max_results", 40));
-        if ("/vs/sys/cmd".equals(path)) return FsTools.sysCmd(arg(p, jb, "cmd"), argInt(p, jb, "timeout_sec", 12));
+        if ("/vs/sys/cmd".equals(path)) {
+            String cmd = arg(p, jb, "cmd");
+            int tmo = argInt(p, jb, "timeout_sec", 20);
+            JSONObject oa = new JSONObject();
+            try {
+                oa.put("cmd", cmd);
+                oa.put("timeout_sec", tmo);
+            } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "sys_cmd", oa.toString(), new DirectExec() {
+                @Override public String run() { return FsTools.sysCmd(ctx, cmd, tmo); }
+            });
+        }
+        if ("/vs/net/capture".equals(path)) {
+            String capArgs = jb != null ? jb.toString() : "{}";
+            if (jb == null && !p.isEmpty()) {
+                try {
+                    JSONObject o = new JSONObject();
+                    for (Map.Entry<String, String> e : p.entrySet()) o.put(e.getKey(), decode(e.getValue()));
+                    capArgs = o.toString();
+                } catch (Throwable ignore) { }
+            }
+            final String fCapArgs = capArgs;
+            return runGatedDirect(ctx, "net_capture", fCapArgs, new DirectExec() {
+                @Override public String run() { return NetCapture.execute(ctx, fCapArgs); }
+            });
+        }
+        if ("/vs/shop/search".equals(path)) {
+            String shopArgs = jb != null ? jb.toString() : "{}";
+            if (jb == null && !p.isEmpty()) {
+                try {
+                    JSONObject o = new JSONObject();
+                    for (Map.Entry<String, String> e : p.entrySet()) o.put(e.getKey(), decode(e.getValue()));
+                    shopArgs = o.toString();
+                } catch (Throwable ignore) { }
+            }
+            final String fShopArgs = shopArgs;
+            return runGatedDirect(ctx, "shop_search", fShopArgs, new DirectExec() {
+                @Override public String run() { return ShopSearch.execute(ctx, fShopArgs, ChatRelay.latestUploadedImagePath()); }
+            });
+        }
+        if ("/vs/shop/compare".equals(path)) {
+            String cmpArgs = jb != null ? jb.toString() : "{}";
+            if (jb == null && !p.isEmpty()) {
+                try {
+                    JSONObject o = new JSONObject();
+                    for (Map.Entry<String, String> e : p.entrySet()) o.put(e.getKey(), decode(e.getValue()));
+                    cmpArgs = o.toString();
+                } catch (Throwable ignore) { }
+            }
+            final String fCmpArgs = cmpArgs;
+            final String fCid = arg(p, jb, "cid");
+            return runGatedDirect(ctx, "shop_compare", fCmpArgs, new DirectExec() {
+                @Override public String run() { return ShopCompare.execute(ctx, fCmpArgs, ChatRelay.latestUploadedImagePath(), fCid); }
+            });
+        }
 
         if ("/vs/create".equals(path)) {
             boolean forceNew = argBool(p, jb, "new", false);
@@ -450,8 +585,9 @@ final class VsServer {
                     + ",\"displayId\":" + did + ",\"nodes\":" + n + ",\"shot\":" + shot + "}";
         }
         if ("/vs/cmd".equals(path)) {
-            String text = arg(p, jb, "text");
-            return VsCmd.runOnSlot(ctx, slot, text == null ? "" : text);
+            final String text = arg(p, jb, "text");
+            JSONObject oa = new JSONObject(); try { oa.put("cmd", text); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "vs_cmd", oa.toString(), new DirectExec() { @Override public String run() { return VsCmd.runOnSlot(ctx, slot, text == null ? "" : text); } });
         }
         if ("/vs/swipe".equals(path)) {
             VsScreen.settleRefresh(slot);
@@ -517,7 +653,22 @@ final class VsServer {
         if ("/vs/kb/search".equals(path)) return KbStore.search(arg(p, jb, "query"), arg(p, jb, "dir"));
         if ("/vs/kb/mkdir".equals(path)) return KbStore.mkdir(arg(p, jb, "path"));
         if ("/vs/kb/move".equals(path)) return KbStore.move(arg(p, jb, "from"), arg(p, jb, "to"));
-        if ("/vs/kb/delete".equals(path)) return KbStore.delete(arg(p, jb, "path"), argBool(p, jb, "force", false));
+        if ("/vs/kb/delete".equals(path)) {
+            final String fPath = arg(p, jb, "path"); final boolean fForce = argBool(p, jb, "force", false);
+            JSONObject oa = new JSONObject(); try { oa.put("path", fPath); } catch (Throwable ignore) { }
+            return runGatedDirect(ctx, "kb_delete", oa.toString(), new DirectExec() { @Override public String run() { return KbStore.delete(fPath, fForce); } });
+        }
+        if ("/vs/kb/init".equals(path)) return KbStore.ensureScaffold(ctx);
+        if ("/vs/kb/bootstrap".equals(path)) return KbStore.buildBootstrapJson(ctx, argInt(p, jb, "max", 2200));
+        if ("/vs/history/record".equals(path)) {
+            return ChatRelay.recordCrossRouteMessage(ctx,
+                    arg(p, jb, "cid"), arg(p, jb, "role"), arg(p, jb, "route"),
+                    arg(p, jb, "msg_id"), arg(p, jb, "text"));
+        }
+        if ("/vs/history/handoff".equals(path)) {
+            boolean commit = argBool(p, jb, "commit", false);
+            return ChatRelay.buildOfficialHandoffJson(ctx, arg(p, jb, "cid"), commit);
+        }
         if ("/vs/history/clear".equals(path)) return ChatRelay.clearHistoryJson(ctx, arg(p, jb, "cid"));
         if ("/vs/uploads/list".equals(path)) return ChatRelay.listUploadsJson(ctx);
 
@@ -579,12 +730,19 @@ final class VsServer {
         try {
             int slot = 0;
             String question = "";
+            String targetHint = "";
+            double argFx = -1.0, argFy = -1.0;
             try {
                 if (argsJson != null && argsJson.trim().startsWith("{")) {
                     JSONObject a = new JSONObject(argsJson);
                     String sl = a.optString("slot", "").trim();
                     if (!sl.isEmpty()) slot = Integer.parseInt(sl);
                     question = a.optString("question", "").trim();
+                    targetHint = a.optString("text", a.optString("desc", a.optString("app", a.optString("key", "")))).trim();
+                    if (a.has("fx") && a.has("fy")) {
+                        argFx = a.optDouble("fx", -1.0);
+                        argFy = a.optDouble("fy", -1.0);
+                    }
                 }
             } catch (Throwable ignore) { }
 
@@ -597,6 +755,7 @@ final class VsServer {
                 compact.put("displayId", did);
                 compact.put("screenW", sw);
                 compact.put("screenH", sh);
+                ExploreTracker.updateBaseline(slot > 0 ? slot : VsScreen.activeSlotId(), ExploreTracker.analyzeDump(rawOut));
                 JSONArray ns = compact.optJSONArray("nodes");
                 if ((ns == null || ns.length() <= 4) && did >= 0) {
                     VisionEye.DualCapture dc = VisionEye.captureDual(ctx, slot, did, sw, sh, question, "", true, route, sessionId);
@@ -618,6 +777,9 @@ final class VsServer {
             JSONObject res = new JSONObject(rawOut);
             if (!res.optBoolean("ok", false)) return rawOut;
 
+            int effSlot = slot > 0 ? slot : VsScreen.activeSlotId();
+            String beforeFp = ExploreTracker.getLastFingerprint(effSlot);
+
             if ("vs_open".equals(toolName) || "vs_attach_real".equals(toolName)) {
                 try { Thread.sleep(1000L); } catch (InterruptedException ignore) { }
             } else if (!"vs_see".equals(toolName)) {
@@ -629,6 +791,19 @@ final class VsServer {
             if (did >= 0) {
                 int sw = VsScreen.screenW(slot) > 0 ? VsScreen.screenW(slot) : 1200;
                 int sh = VsScreen.screenH(slot) > 0 ? VsScreen.screenH(slot) : 2670;
+                if (!"vs_see".equals(toolName)) {
+                    int maxWait = ("vs_open".equals(toolName) || "vs_attach_real".equals(toolName)) ? 2400 : 1400;
+                    ExploreTracker.ScreenState settled = ExploreTracker.waitForPageSettle(did, beforeFp, maxWait);
+                    VsScreen.Slot sObj = VsScreen.getSlot(effSlot);
+                    String pkgNow = (sObj != null && sObj.lastPkg != null) ? sObj.lastPkg : "";
+                    ExploreTracker.DiffOutcome diff = ExploreTracker.recordAndEvaluate(
+                            effSlot, pkgNow, toolName, targetHint, argFx, argFy, beforeFp, settled);
+                    res.put("page_changed", diff.pageChanged);
+                    res.put("stagnant_streak", diff.stagnantStreak);
+                    if (!diff.weekHint.isEmpty()) res.put("week_hint", diff.weekHint);
+                    if (!diff.recoveryHint.isEmpty()) res.put("recovery_hint", diff.recoveryHint);
+                    if (diff.isTimetableLike) res.put("timetable_detected", true);
+                }
                 boolean alwaysVision = "vs_see".equals(toolName) || res.optBoolean("conflictRecovered", false);
                 String existingPath = "vs_see".equals(toolName) ? res.optString("path", "") : "";
                 VisionEye.DualCapture dc = VisionEye.captureDual(ctx, slot, did, sw, sh, question, existingPath, alwaysVision, route, sessionId);

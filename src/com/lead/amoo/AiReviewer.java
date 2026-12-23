@@ -229,6 +229,12 @@ final class AiReviewer {
             boolean ov = "true".equalsIgnoreCase(String.valueOf(a.opt("overwrite")));
             sb.append("fs_move".equals(toolName) ? "[移动文件]\n" : "[复制文件]\n")
                     .append("from=").append(from).append("\nto=").append(to).append("\noverwrite=").append(ov);
+        } else if ("net_capture".equals(toolName)) {
+            sb.append("[网络抓包]\naction=").append(NetCapture.normalizeAction(a.optString("action", "capture")))
+                    .append(" iface=").append(a.optString("iface", "any"))
+                    .append(" duration=").append(a.optString("duration_sec", "8"))
+                    .append(" filter=").append(a.optString("filter", ""))
+                    .append(" pkg=").append(a.optString("pkg", a.optString("app", "")));
         } else if ("vs_cmd".equals(toolName)) {
             sb.append("[快捷口令]\n").append(a.optString("cmd", ""));
         } else {

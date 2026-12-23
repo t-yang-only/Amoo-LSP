@@ -185,22 +185,60 @@ final class VsCmd {
                 matched = VsUi.nodeAtPoint(did, tapX, tapY, w, h);
             }
 
-            String tapRes = VsScreen.inputSlot(slot, "tap", String.valueOf(tapX), String.valueOf(tapY));
-            boolean ok = tapRes.contains("\"ok\":true");
-            String transport = "input_tap";
-            if (!ok) {
-                // Fallback 1: UiAutomation.injectInputEvent on displayId
-                String inj = VsUi.injectClick(did, tapX, tapY);
-                if (inj.contains("\"ok\":true")) {
-                    ok = true;
-                    transport = "inject_touch";
-                } else if (matched != null) {
-                    // Fallback 2: AccessibilityNodeInfo.ACTION_CLICK
+            boolean allowA11yFallback = false;
+            try {
+                JSONObject cfg = CfgClient.get(ctx);
+                allowA11yFallback = "true".equalsIgnoreCase(Store.str(cfg, "a11y_fallback", "false"));
+            } catch (Throwable ignore) { }
+            String beforeFp = "";
+            if (matched != null) {
+                try { beforeFp = ExploreTracker.analyzeDump(VsUi.dump(did)).fingerprint; } catch (Throwable ignore) { }
+            }
+
+            // Prefer fast in-process VsUiDaemon inject_touch (~15-40ms) over slow su + /system/bin/input (~500-980ms)!
+            boolean ok = false;
+            String transport = "inject_touch";
+            String tapRes = "";
+            String inj = VsUi.injectClick(did, tapX, tapY);
+            if (inj != null && inj.contains("\"ok\":true")) {
+                ok = true;
+                VsScreen.markAction(slot);
+                // 针对部分 WebView / 自定义容器：inject_touch 返回成功但页面无反应时补打一次 a11y_click。
+                // 安全约束：默认关闭（需 store 开关 a11y_fallback=true 才启用）；且仅对「明确 clickable 且带文本匹配」的
+                // 非提交/开关类元素重试一次，避免慢页面或重复点击开关/提交造成二次触发。
+                if (allowA11yFallback
+                        && matched != null && matched.clickable && matched.score >= 60
+                        && (!t.isEmpty() || !d.isEmpty())
+                        && !isRiskyRetryTarget(t, d)
+                        && !isRiskyRetryTarget(matched.text, matched.desc)
+                        && !isSwitchLikeControl(matched.cls)
+                        && !beforeFp.isEmpty() && !"empty".equals(beforeFp)) {
+                    try {
+                        Thread.sleep(320L);
+                        String afterFp = ExploreTracker.analyzeDump(VsUi.dump(did)).fingerprint;
+                        if (beforeFp.equals(afterFp)) {
+                            String a11y = VsUi.a11yClick(did, tapX, tapY, !t.isEmpty() ? t : d);
+                            if (a11y != null && a11y.contains("\"ok\":true")) {
+                                transport = "inject_touch+a11y_fallback";
+                            }
+                        }
+                    } catch (Throwable ignore) { }
+                }
+            } else {
+                // Fallback 1: AccessibilityNodeInfo.ACTION_CLICK when we matched a concrete node
+                if (matched != null) {
                     String a11y = VsUi.a11yClick(did, tapX, tapY, !t.isEmpty() ? t : d);
-                    if (a11y.contains("\"ok\":true")) {
+                    if (a11y != null && a11y.contains("\"ok\":true")) {
                         ok = true;
                         transport = "a11y_click";
+                        VsScreen.markAction(slot);
                     }
+                }
+                // Fallback 2: su /system/bin/input (skip redundant conflict checks already performed above)
+                if (!ok) {
+                    tapRes = VsScreen.inputSlot(slot, true, "tap", String.valueOf(tapX), String.valueOf(tapY));
+                    ok = tapRes != null && tapRes.contains("\"ok\":true");
+                    transport = "input_tap";
                 }
             }
 
@@ -240,24 +278,112 @@ final class VsCmd {
         }
     }
 
-    /** 列出手机桌面可启动的应用名称与包名，方便精确调用 vs_open。 */
+    private static final String[] RISKY_RETRY_WORDS = new String[]{
+            "提交", "确认", "确定", "支付", "付款", "购买", "下单", "接受", "同意", "删除", "清空", "退出",
+            "发送", "拨号", "拨打", "登录", "注册", "提交订单", "立即购买", "去支付", "授权", "允许",
+            "submit", "confirm", "pay", "buy", "delete", "send", "login", "allow", "accept"
+    };
+
+    /** Switch/CheckBox/Toggle 等开关类控件点击会改变状态，自动补点会切回原状态，一律不重试。 */
+    static boolean isSwitchLikeControl(String cls) {
+        if (cls == null) return false;
+        String c = cls.toLowerCase(Locale.US);
+        return c.contains("switch") || c.contains("checkbox") || c.contains("toggle") || c.contains("radiobutton")
+                || c.contains("compoundbutton");
+    }
+
+    /** 提交/支付/开关类目标不做自动补点，避免重复触发。 */
+    static boolean isRiskyRetryTarget(String text, String desc) {
+        String hay = ((text == null ? "" : text) + " " + (desc == null ? "" : desc)).toLowerCase(Locale.US);
+        for (String w : RISKY_RETRY_WORDS) {
+            if (hay.contains(w)) return true;
+        }
+        return false;
+    }
+
+    /** 快速滑动：优先走 VsUiDaemon inject_swipe（~20ms 启动），失败回退 /system/bin/input。 */    /** 快速滑动：优先走 VsUiDaemon inject_swipe（~20ms 启动），失败回退 /system/bin/input。 */
+    static String fastSwipe(int slot, int x1, int y1, int x2, int y2, int durMs) {
+        VsScreen.ensureSlotDisplaySynced(slot);
+        VsScreen.ConflictOutcome co = VsScreen.resolveVirtualConflict(null, slot, 25000);
+        if (co.blocked) return co.errorJson;
+        int did = VsScreen.activeDisplay(slot);
+        if (did < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建\"}";
+        String inj = VsUi.injectSwipe(did, x1, y1, x2, y2, durMs);
+        if (inj != null && inj.contains("\"ok\":true")) {
+            VsScreen.markAction(slot);
+            return "{\"ok\":true,\"slot\":" + (slot > 0 ? slot : VsScreen.activeSlotId())
+                    + ",\"displayId\":" + did + ",\"transport\":\"inject_swipe\"}";
+        }
+        return VsScreen.inputSlot(slot, true, "swipe",
+                String.valueOf(x1), String.valueOf(y1), String.valueOf(x2), String.valueOf(y2), String.valueOf(durMs));
+    }
+
+    /** 快速按键：优先走 VsUiDaemon inject_key，失败回退 /system/bin/input。 */
+    static String fastKey(int slot, int keyCode) {
+        VsScreen.ensureSlotDisplaySynced(slot);
+        VsScreen.ConflictOutcome co = VsScreen.resolveVirtualConflict(null, slot, 25000);
+        if (co.blocked) return co.errorJson;
+        int did = VsScreen.activeDisplay(slot);
+        if (did < 0) return "{\"ok\":false,\"error\":\"虚拟屏未创建\"}";
+        String inj = VsUi.injectKey(did, keyCode);
+        if (inj != null && inj.contains("\"ok\":true")) {
+            VsScreen.markAction(slot);
+            return "{\"ok\":true,\"slot\":" + (slot > 0 ? slot : VsScreen.activeSlotId())
+                    + ",\"displayId\":" + did + ",\"transport\":\"inject_key\",\"keycode\":" + keyCode + "}";
+        }
+        return VsScreen.inputSlot(slot, true, "keyevent", String.valueOf(keyCode));
+    }
+
+    /** 列出手机桌面可启动的应用名称与包名；传入 query 时按领域意图智能排序返回候选应用（冷启动首选）。 */
     static String listApps(Context ctx) {
+        return listApps(ctx, "");
+    }
+
+    static String listApps(Context ctx, String query) {
         try {
             List<ResolveInfo> ris = ctx.getPackageManager().queryIntentActivities(
                     new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0);
-            JSONArray arr = new JSONArray();
+            List<ExploreTracker.AppEntry> entries = new java.util.ArrayList<ExploreTracker.AppEntry>();
             if (ris != null) {
                 for (ResolveInfo ri : ris) {
                     if (ri.activityInfo == null) continue;
                     CharSequence n = ri.loadLabel(ctx.getPackageManager());
                     String lab = n == null ? "" : n.toString().trim();
-                    arr.put(lab + " (" + ri.activityInfo.packageName + ")");
+                    entries.add(new ExploreTracker.AppEntry(lab, ri.activityInfo.packageName));
                 }
             }
+            String q = query == null ? "" : query.trim();
             JSONObject o = new JSONObject();
             o.put("ok", true);
-            o.put("count", arr.length());
-            o.put("apps", arr);
+            o.put("total_installed", entries.size());
+            if (!q.isEmpty()) {
+                List<ExploreTracker.RankedApp> ranked = ExploreTracker.rankCandidateApps(entries, q);
+                JSONArray cand = new JSONArray();
+                int cap = Math.min(ranked.size(), 25);
+                for (int i = 0; i < cap; i++) {
+                    ExploreTracker.RankedApp ra = ranked.get(i);
+                    JSONObject item = new JSONObject();
+                    item.put("label", ra.label);
+                    item.put("package", ra.packageName);
+                    item.put("score", ra.score);
+                    if (!ra.reason.isEmpty()) item.put("reason", ra.reason);
+                    cand.put(item);
+                }
+                o.put("query", q);
+                o.put("count", cand.length());
+                o.put("candidates", cand);
+                if (cand.length() == 0) {
+                    o.put("hint", "未匹配到相关应用，可传 query=\"\" 列出全部已装应用或用 ask_user 询问用户课表所在 App");
+                }
+            } else {
+                JSONArray arr = new JSONArray();
+                for (int i = 0; i < entries.size(); i++) {
+                    ExploreTracker.AppEntry ae = entries.get(i);
+                    arr.put(ae.label + " (" + ae.packageName + ")");
+                }
+                o.put("count", arr.length());
+                o.put("apps", arr);
+            }
             return o.toString();
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
@@ -381,6 +507,16 @@ final class VsCmd {
 
     static String tapOnSlot(Context ctx, int slot, String target) {
         return dualTap(ctx, slot, target, target, false, -1, -1, false, -1, -1);
+    }
+
+    /** 判断目标是否为终端模拟器（如 Termux）；用于拦截模型误用视觉操作敲命令。 */
+    static boolean isTerminalApp(String labelOrPkg) {
+        if (labelOrPkg == null || labelOrPkg.trim().isEmpty()) return false;
+        String s = labelOrPkg.trim().toLowerCase(Locale.US);
+        return s.equals("termux") || s.startsWith("com.termux")
+                || s.contains("termux")
+                || s.equals("终端") || s.equals("终端模拟器") || s.equals("terminal")
+                || s.equals("jackpal.androidterm") || s.equals("com.termoneplus");
     }
 
     static String openByLabel(Context ctx, String label) { return openByLabelOnSlot(ctx, 0, label); }

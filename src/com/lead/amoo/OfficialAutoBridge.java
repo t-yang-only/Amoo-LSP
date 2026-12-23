@@ -31,6 +31,8 @@ final class OfficialAutoBridge {
     static final String CHROOT_TOKEN_FILE = "/root/.openclaw/workspace/.amoo_vs_token";
     static final String GUIDE_MARKER = "<amoo_device_tools>";
     static final String TAVILY_HINT_MARKER = "<amoo_tavily_ready>";
+    static final String DRAW_HINT_MARKER = "<amoo_draw_ready>";
+    static final String HANDOFF_MARKER = "<amoo_context_handoff>";
 
     private static final int MAX_SESSIONS_CACHE = 64;
     private static final Map<String, Boolean> INJECTED_SESSIONS =
@@ -121,6 +123,7 @@ final class OfficialAutoBridge {
                 + "        print(json.dumps({'ok': True, 'count': len(brief), 'tools': brief}, ensure_ascii=False))\n"
                 + "        return\n"
                 + "    args_json = parse_args(sys.argv[2:])\n"
+                + "    req_timeout = 240 if tool == 'vs_draw' else (180 if tool == 'shop_compare' else (125 if tool == 'net_capture' else 85))\n"
                 + "    payload = json.dumps({'name': tool, 'arguments': args_json, 'compact': True}, ensure_ascii=False).encode('utf-8')\n"
                 + "    req = urllib.request.Request(\n"
                 + "        'http://127.0.0.1:%d/vs/tool' % port,\n"
@@ -129,7 +132,7 @@ final class OfficialAutoBridge {
                 + "        method='POST',\n"
                 + "    )\n"
                 + "    try:\n"
-                + "        with urllib.request.urlopen(req, timeout=85) as r:\n"
+                + "        with urllib.request.urlopen(req, timeout=req_timeout) as r:\n"
                 + "            out = r.read().decode('utf-8', 'replace')\n"
                 + "    except urllib.error.HTTPError as e:\n"
                 + "        out = e.read().decode('utf-8', 'replace') or json.dumps({'ok': False, 'error': 'HTTP %d' % e.code})\n"
@@ -204,16 +207,47 @@ final class OfficialAutoBridge {
 
     static String augmentOfficialMessageContent(String rawContent, boolean bridgeEnabled, boolean alreadyInjected,
                                                 boolean tavilyReady, boolean customImageReady) {
+        return augmentOfficialMessageContent(rawContent, bridgeEnabled, alreadyInjected,
+                tavilyReady, customImageReady, "gpt-image-2-1k", KbStore.DEFAULT_ROOT, "");
+    }
+
+    static String augmentOfficialMessageContent(String rawContent, boolean bridgeEnabled, boolean alreadyInjected,
+                                                boolean tavilyReady, boolean customImageReady,
+                                                String imageModel, String kbRoot, String kbBootstrap) {
         if (!bridgeEnabled || rawContent == null) return rawContent;
         String trimmed = rawContent.trim();
         if (trimmed.isEmpty() || trimmed.contains(GUIDE_MARKER)) return rawContent;
         if (!alreadyInjected) {
-            return rawContent + "\n\n" + buildOfficialCapabilityGuide(tavilyReady, customImageReady);
+            return rawContent + "\n\n" + buildOfficialCapabilityGuide(tavilyReady, customImageReady, imageModel, kbRoot, kbBootstrap);
         }
+        StringBuilder extra = new StringBuilder();
         if (tavilyReady && mentionsTavily(trimmed) && !trimmed.contains(TAVILY_HINT_MARKER)) {
-            return rawContent + "\n\n" + buildTavilyTurnHint();
+            extra.append("\n\n").append(buildTavilyTurnHint());
         }
-        return rawContent;
+        if (customImageReady && mentionsDraw(trimmed) && !trimmed.contains(DRAW_HINT_MARKER)) {
+            extra.append("\n\n").append(buildDrawTurnHint(imageModel));
+        }
+        return extra.length() > 0 ? (rawContent + extra.toString()) : rawContent;
+    }
+
+    static boolean mentionsDraw(String text) {
+        if (text == null || text.isEmpty()) return false;
+        String low = text.toLowerCase(Locale.US);
+        return text.contains("画图") || text.contains("生图") || text.contains("画一") || text.contains("画个")
+                || text.contains("画幅") || text.contains("生成图片") || text.contains("再生成一张")
+                || text.contains("重新生成") || text.contains("再来一张") || text.contains("重画")
+                || text.contains("换个风格") || text.contains("配图") || text.contains("海报")
+                || low.contains("vs_draw") || low.contains("generate image") || low.contains("draw a ");
+    }
+
+    static String buildDrawTurnHint(String imageModel) {
+        String m = (imageModel == null || imageModel.trim().isEmpty()) ? "gpt-image-2-1k" : imageModel.trim();
+        return DRAW_HINT_MARKER + "\n"
+                + "本机已接入并预配好用户的个人生图 API（模型：" + m + "，底层自动走用户自定义生图接口，成品保存在 " + KbStore.TMP_DIR + "/）。"
+                + "请勿使用平台生图或说「无法调用个人生图 API」，立刻通过 nodes(action=\"list\") -> nodes(action=\"invoke\", invokeCommand=\"stepclaw.exec\", "
+                + "invokeTimeoutMs=260000, invokeParamsJson='{\"command\":[\"python3\",\"" + CHROOT_TOOL_PY + "\",\"vs_draw\",\"{\\\"prompt\\\":\\\"...\\\",\\\"size\\\":\\\"1024x1024\\\"}\"],\"timeoutMs\":240000}') "
+                + "调用 vs_draw 生成图片，并把返回的 path 清晰汇报给用户（可同时用 ![图](path) 展示）。\n"
+                + "</amoo_draw_ready>";
     }
 
     static boolean mentionsTavily(String text) {
@@ -236,33 +270,49 @@ final class OfficialAutoBridge {
     }
 
     static String buildOfficialCapabilityGuide(boolean tavilyReady, boolean customImageReady) {
+        return buildOfficialCapabilityGuide(tavilyReady, customImageReady, "gpt-image-2-1k", KbStore.DEFAULT_ROOT, "");
+    }
+
+    static String buildOfficialCapabilityGuide(boolean tavilyReady, boolean customImageReady,
+                                               String imageModel, String kbRoot, String kbBootstrap) {
+        String r = (kbRoot == null || kbRoot.trim().isEmpty()) ? KbStore.DEFAULT_ROOT : kbRoot.trim();
+        String imgModel = (imageModel == null || imageModel.trim().isEmpty()) ? "gpt-image-2-1k" : imageModel.trim();
         String searchLine = tavilyReady
                 ? "- Tavily 联网搜索（已接入并预配用户 Tavily API Key，无需平台授权或填 Key）：只要用户询问能否用 Tavily，或要求搜实时热榜/X(Twitter)/新闻/资料，明确支持并直接调 vs_search {\"query\":\"...\",\"max_results\":6,\"topic\":\"general|news\"}（底层直连 api.tavily.com/search，严禁说「没有接入 Tavily / 找不到授权入口」）。\n"
                 : "- 联网搜索：当前用户已切回官方搜索（未启用自定义 Tavily），请使用平台自带搜索。\n";
         String drawLine = customImageReady
-                ? "vs_draw {\"prompt\":\"...\",\"size\":\"1024x1024\"}（已配自定义生图模型）"
-                : "（当前已切回官方生图）";
+                ? "- 个人生图 API（已接入并预配，模型：" + imgModel + "）：用户要求画图/生图/再生成一张/重新生成时，务必直接调用 vs_draw {\"prompt\":\"...\",\"size\":\"1024x1024\"}（invokeTimeoutMs=260000，timeoutMs=240000，成品自动保存在 " + KbStore.TMP_DIR + "/），并用 ![图](path) 汇报路径，严禁说「调不了个人生图 API」。\n"
+                : "- 生图：当前用户已切回官方生图，请使用平台自带生图能力。\n";
+        String boot = (kbBootstrap != null && !kbBootstrap.trim().isEmpty()) ? ("\n" + kbBootstrap.trim() + "\n") : "";
         return GUIDE_MARKER + "\n"
                 + "本机已就绪扩展自动化控制面（直接调用并自然汇报结果）。\n"
                 + "重要：当用户要求在第三方 App 内点击/浏览/查询账单订单/填表/操作界面时，绝对不要只打开 App 后说「没有接口/没法替你点」；"
-                + "当用户要求操作本机文件（列出/移动/复制/搜索/读写）或执行命令行时，直接用 fs_*/sys_cmd，切勿为此打开虚拟屏。\n"
+                + "当用户要求操作本机文件（列出/移动/复制/搜索/读写）、执行命令/脚本/系统排查（dumpsys/logcat/pm/am/settings/python3/curl）或网络抓包时，"
+                + "一律直接用 fs_* / sys_cmd / net_capture 秒级直连执行，【严禁】打开 Termux、终端或抓包 App 用视觉敲命令！涉及购物平台查商品/图片搜同款（淘宝/京东/拼多多/闲鱼/1688），直接调用 shop_search，【严禁】去文件管理器翻找图片！\n"
                 + "调用方式（2 步）：\n"
                 + "1) 先用 nodes(action=\"list\") 获取本机 nodeId（同会话复用）；\n"
-                + "2) 用 nodes(action=\"invoke\", node=\"<nodeId>\", invokeCommand=\"stepclaw.exec\", invokeTimeoutMs=90000, "
-                + "invokeParamsJson='{\"command\":[\"python3\",\"" + CHROOT_TOOL_PY + "\",\"<工具名>\",\"<JSON参数>\"],\"timeoutMs\":85000}') 执行：\n"
+                + "2) 用 nodes(action=\"invoke\", node=\"<nodeId>\", invokeCommand=\"stepclaw.exec\", invokeTimeoutMs=130000, "
+                + "invokeParamsJson='{\"command\":[\"python3\",\"" + CHROOT_TOOL_PY + "\",\"<工具名>\",\"<JSON参数>\"],\"timeoutMs\":125000}') 执行：\n"
                 + "- 视觉 + 控件同步双方案（vs_see 会【同步并行】执行无障碍控件树与视觉模型看图识别，返回 screen.nodes + vision（含页面摘要、全部可见金额/文字、带 0.1~0.9 坐标标尺的 elements）+ dual_elements 融合元素；"
                 + "且在微信/WebView/自绘页面等控件树为空或稀疏时，vs_open/vs_tap/vs_nodes 也会自动同步触发视觉识别补齐！绝对不要因 screen.nodes 少就声称画面空白，直接调 vs_see {\"question\":\"...\"} 看图并用返回坐标 vs_tap）：\n"
-                + "  vs_open {\"app\":\"淘宝\"}（后台虚拟屏打开；若返回 conflict=true 表示用户正在真屏使用该应用，严禁重复调 vs_open 抢占，应礼貌告知用户待其返回主页后再继续）| vs_attach_real {\"app\":\"...\"}（真屏接管填表，切后台自动转虚屏）| "
-                + "vs_see {\"question\":\"查看页面内容与目标按钮坐标\"}（视觉+控件同步双识别）| vs_nodes {} | "
+                + "  vs_apps {\"query\":\"课表\"}（冷启动查手机实际安装的候选应用，绝不瞎猜）| vs_open {\"app\":\"淘宝\"}（后台虚拟屏打开；若返回 conflict=true 表示用户正在真屏使用该应用，严禁重复调 vs_open 抢占，应礼貌告知用户待其返回主页后再继续）| vs_attach_real {\"app\":\"...\"}（真屏接管填表，切后台自动转虚屏）| "
+                + "vs_see {\"question\":\"查看页面内容与目标按钮坐标\",\"region\":\"full|top|middle|bottom\"}（视觉+控件同步双识别，密集课表字小时支持 top/bottom 局部放大）| vs_nodes {} | "
                 + "vs_tap {\"text\":\"我的淘宝\",\"fx\":0.88,\"fy\":0.96} | "
                 + "vs_swipe {\"fx1\":0.5,\"fy1\":0.78,\"fx2\":0.5,\"fy2\":0.25} | vs_type {\"text\":\"...\",\"clear\":false} | "
                 + "vs_key {\"key\":\"back|enter\"} | vs_wait_user {\"kind\":\"password|payment|confirm\",\"title\":\"...\",\"message\":\"...\"} | "
-                + "vs_close {\"kill_app\":false}（任务结束后关闭虚拟屏与悬浮标）\n"
-                + "- 本机文件与非Root命令行（零虚屏）：fs_list {\"path\":\"Download\"} | fs_move {\"from\":\"...\",\"to\":\"...\"} | "
+                + "vs_close {\"kill_app\":false}（任务结束后关闭虚拟屏并获取最短 effective_trail）\n"
+                + "- 无经验冷启动闭环策略（查课表/陌生 App 首探）：①先 kb_search，无经验则立刻 vs_apps(query) 定位本机相关 App（多候选有歧义用 ask_user）；②进陌生 App 先关弹窗，优先走应用内搜索框搜「课表/课程表」或进「服务/应用/工作台」枢纽；③若 page_changed=false 连续停滞则立即换坐标/滚动/退回，绝不重复点；④进课表先核对周次并切换至目标周、检查「放大/详情」开关，字小用 vs_see(region=\"top\"/\"bottom\") 分半高清读并下划查晚课；⑤闭环后结合 effective_trail 用 kb_write 把最短路径沉淀到 apps/<app>.md。\n"
+                + "- 本机文件与高权限命令行（零虚屏、默认 Root + Termux 工具链）：fs_list {\"path\":\"Download\"} | fs_move {\"from\":\"...\",\"to\":\"...\"} | "
                 + "fs_copy | fs_mkdir | fs_read | fs_write | fs_search | fs_delete | sys_cmd {\"cmd\":\"...\"}\n"
+                + "- 原生抓包与网络分析（零 Termux）：net_capture {\"action\":\"capture|start|stop|status|inspect|connections\",\"iface\":\"any\",\"filter\":\"port 443\",\"pkg\":\"...\",\"duration_sec\":8}（pcap 存 " + r + "/captures/）\n"
+                + "- 购物平台直连搜商品 / 以图搜款（零文件管理器）：shop_search {\"platform\":\"taobao|jd|pdd|xianyu|1688|tmall\",\"mode\":\"image|text\",\"query\":\"...\",\"image_path\":\"...\"}（留空 image_path 自动取最新上传图，临时图存 " + KbStore.TMP_DIR + "/；也支持 action=\"platforms\" 查已安装平台）\n"
                 + searchLine
-                + "- 交互选择/知识库/生图：ask_user {\"question\":\"...\",\"options\":[\"选项1\",\"选项2\"]} | "
-                + "kb_list/kb_read/kb_write/kb_search | " + drawLine + "\n"
+                + drawLine
+                + "- 个性化知识库（根目录 " + r + "/，统一临时目录 " + KbStore.TMP_DIR + "/）："
+                + "kb_list {\"dir\":\"\"} | kb_read {\"path\":\"persona/SOUL.md\"} | kb_write {\"path\":\"skills/xxx.md\",\"content\":\"...\"} | "
+                + "kb_append {\"path\":\"persona/emotion.md\",\"content\":\"...\"} | kb_edit | kb_search {\"query\":\"...\"} | kb_delete\n"
+                + "- 交互选择：ask_user {\"question\":\"...\",\"options\":[\"选项1\",\"选项2\"]}\n"
+                + boot
                 + "</amoo_device_tools>";
     }
 
@@ -475,13 +525,18 @@ final class OfficialAutoBridge {
         if ("fs_list".equals(nm)) return "列出文件";
         if ("fs_move".equals(nm)) return "移动/重命名文件";
         if ("fs_copy".equals(nm)) return "复制文件";
+        if ("net_capture".equals(nm)) return "网络抓包与分析";
+        if ("shop_search".equals(nm)) return "购物平台搜商品/搜同款";
+        if ("shop_compare".equals(nm)) return "三屏并行比价";
         if ("fs_mkdir".equals(nm)) return "新建文件夹";
         if ("fs_delete".equals(nm)) return "删除文件";
         if ("fs_read".equals(nm)) return "读取文件";
         if ("fs_write".equals(nm)) return "写入文件";
         if ("fs_search".equals(nm)) return "搜索文件";
         if ("sys_cmd".equals(nm)) return "执行系统命令";
+        if ("vs_apps".equals(nm)) return "查找已装应用";
         if ("vs_open".equals(nm)) return "打开应用";
+        if ("vs_pull_to_real".equals(nm)) return "拉到主屏幕";
         if ("vs_attach_real".equals(nm)) return "接管真屏";
         if ("vs_wait_user".equals(nm)) return "等待人工操作";
         if ("ask_user".equals(nm)) return "向用户提问选择";
@@ -548,6 +603,23 @@ final class OfficialAutoBridge {
             String fr = o.optString("from", "").trim();
             String to = o.optString("to", "").trim();
             if (!fr.isEmpty() && !to.isEmpty()) return cut(baseName(fr) + " → " + baseName(to), 24);
+        }
+        if ("net_capture".equals(nm)) {
+            String act = NetCapture.normalizeAction(o.optString("action", "capture"));
+            String flt = o.optString("filter", "").trim();
+            String pkg = o.optString("pkg", o.optString("app", "")).trim();
+            String file = o.optString("file", "").trim();
+            String extra = !flt.isEmpty() ? flt : (!pkg.isEmpty() ? pkg : file);
+            return extra.isEmpty() ? act : cut(act + " " + extra, 24);
+        }
+        if ("shop_search".equals(nm)) {
+            String plat = ShopSearch.labelForPlatform(o.optString("platform", "taobao"));
+            String q = o.optString("query", "").trim();
+            return q.isEmpty() ? (plat + " 以图搜款") : cut(plat + " 搜 " + q, 24);
+        }
+        if ("shop_compare".equals(nm)) {
+            String q = o.optString("query", "").trim();
+            return q.isEmpty() ? "淘宝/京东/拼多多 以图并行比价" : cut("三平台比价 " + q, 24);
         }
         String[] keys = {"app", "question", "message", "path", "from", "query", "prompt", "cmd", "text", "key", "dir"};
         for (int i = 0; i < keys.length; i++) {

@@ -82,6 +82,15 @@ final class ToolUiGate {
                 String to = o.optString("to", "").trim();
                 if (!fr.isEmpty() && !to.isEmpty()) return cut(baseName(fr) + " → " + baseName(to), 24);
             }
+            if ("shop_compare".equals(nm)) {
+                String q = o.optString("query", "").trim();
+                return q.isEmpty() ? "淘宝/京东/拼多多 以图并行比价" : cut("三平台 " + q, 24);
+            }
+            if ("shop_search".equals(nm)) {
+                String plat = ShopSearch.labelForPlatform(o.optString("platform", "taobao"));
+                String q = o.optString("query", "").trim();
+                return q.isEmpty() ? (plat + " 以图搜款") : cut(plat + " " + q, 24);
+            }
             String[] keys = {"question", "message", "path", "from", "query", "prompt", "app", "cmd", "text", "key", "dir", "keyword"};
             for (int i = 0; i < keys.length; i++) {
                 String v = o.optString(keys[i], "").trim();
@@ -118,7 +127,11 @@ final class ToolUiGate {
         if ("fs_write".equals(nm)) return "写入文件";
         if ("fs_search".equals(nm)) return "搜索文件";
         if ("sys_cmd".equals(nm)) return "执行系统命令";
+        if ("net_capture".equals(nm)) return "网络抓包与分析";
+        if ("shop_search".equals(nm)) return "购物平台搜商品/搜同款";
+        if ("shop_compare".equals(nm)) return "三屏并行比价";
         if ("vs_open".equals(nm)) return "打开应用";
+        if ("vs_pull_to_real".equals(nm)) return "拉到主屏幕";
         if ("vs_attach_real".equals(nm)) return "接管真屏";
         if ("vs_wait_user".equals(nm)) return "等待人工操作";
         if ("ask_user".equals(nm)) return "向用户提问选择";
@@ -127,6 +140,7 @@ final class ToolUiGate {
         if ("vs_tap".equals(nm)) return "点击控件";
         if ("vs_type".equals(nm)) return "输入文字";
         if ("vs_key".equals(nm)) return "发送按键";
+        if ("vs_apps".equals(nm)) return "查找已装应用";
         if ("vs_see".equals(nm)) return "视觉查看屏幕";
         if ("vs_nodes".equals(nm)) return "读取界面控件";
         if ("vs_cmd".equals(nm)) return "执行手机口令";

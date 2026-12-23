@@ -88,6 +88,8 @@ final class AuditStore {
     static String toolCategory(String toolName) {
         if (toolName == null || toolName.isEmpty()) return "other";
         if (toolName.startsWith("fs_")) return "file";
+        if ("net_capture".equals(toolName)) return "net";
+        if ("shop_search".equals(toolName) || "shop_compare".equals(toolName)) return "shop";
         if ("sys_cmd".equals(toolName) || "vs_cmd".equals(toolName)
                 || "exec".equals(toolName) || "stepclaw.exec".equals(toolName)) return "cmd";
         if (toolName.startsWith("kb_")) return "kb";
@@ -100,11 +102,17 @@ final class AuditStore {
 
     static boolean isCommandTool(String toolName) {
         return "sys_cmd".equals(toolName) || "vs_cmd".equals(toolName)
+                || "net_capture".equals(toolName)
                 || "exec".equals(toolName) || "stepclaw.exec".equals(toolName);
     }
 
     /** 提取命令主程序名（供命令统计 by_bin 排行）。 */
     static String extractCommandBin(String toolName, String scriptOrCmd) {
+        if ("net_capture".equals(toolName)) {
+            JSONObject a = PermissionGate.parseArgsQuiet(scriptOrCmd);
+            String act = NetCapture.normalizeAction(a.optString("action", "capture"));
+            return "net:" + act;
+        }
         if ("vs_cmd".equals(toolName)) {
             String t = scriptOrCmd == null ? "" : scriptOrCmd.trim();
             if (t.isEmpty()) return "vs_cmd";

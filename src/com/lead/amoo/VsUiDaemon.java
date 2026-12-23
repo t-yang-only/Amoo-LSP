@@ -65,9 +65,13 @@ public final class VsUiDaemon {
     private volatile String lastErr;
 
     private static volatile Method sSetDisplayIdMethod;
+    private static volatile Method sKeySetDisplayIdMethod;
+
+    private volatile String authToken = "";
 
     public static void main(String[] args) {
         long idleMs = DEFAULT_IDLE_MS;
+        String token = "";
         if (args != null) {
             for (int i = 0; i < args.length; i++) {
                 if ("--idle-ms".equals(args[i]) && i + 1 < args.length) {
@@ -75,12 +79,28 @@ public final class VsUiDaemon {
                         long v = Long.parseLong(args[++i].trim());
                         if (v >= 5000L && v <= 600000L) idleMs = v;
                     } catch (Throwable ignore) { }
+                } else if ("--token".equals(args[i]) && i + 1 < args.length) {
+                    token = args[++i].trim();
                 }
             }
         }
         VsUiDaemon daemon = new VsUiDaemon();
         daemon.idleTimeoutMs = idleMs;
+        daemon.authToken = token == null ? "" : token;
         daemon.run();
+    }
+
+    private boolean authorized(Map<String, String> q) {
+        // fail-closed: a daemon started without a token refuses every privileged endpoint
+        if (authToken == null || authToken.isEmpty()) return false;
+        String got = q.get("tok");
+        if (got == null) got = "";
+        try {
+            return java.security.MessageDigest.isEqual(
+                    got.getBytes("UTF-8"), authToken.getBytes("UTF-8"));
+        } catch (Throwable ignore) {
+            return false;
+        }
     }
 
     private void run() {
@@ -266,6 +286,13 @@ public final class VsUiDaemon {
                 writeJson(s, o);
                 return;
             }
+            if (!"/ping".equals(path) && !authorized(q)) {
+                JSONObject o = new JSONObject();
+                o.put("ok", false);
+                o.put("error", "unauthorized: missing or invalid X-Amoo-Vs token");
+                writeJson(s, o);
+                return;
+            }
             if ("/shutdown".equals(path)) {
                 JSONObject o = new JSONObject();
                 o.put("ok", true);
@@ -285,6 +312,13 @@ public final class VsUiDaemon {
                 o = performA11yClick(display, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1), decode(q.get("text")));
             } else if ("/click".equals(path)) {
                 o = performInjectClick(display, parseInt(q.get("x"), -1), parseInt(q.get("y"), -1));
+            } else if ("/swipe".equals(path)) {
+                o = performInjectSwipe(display,
+                        parseInt(q.get("x1"), 0), parseInt(q.get("y1"), 0),
+                        parseInt(q.get("x2"), 0), parseInt(q.get("y2"), 0),
+                        parseInt(q.get("dur"), 260));
+            } else if ("/key".equals(path)) {
+                o = performInjectKey(display, parseInt(q.get("keycode"), 4));
             } else if ("/set_text".equals(path)) {
                 o = performSetText(display, decode(q.get("text")));
             } else {
@@ -652,6 +686,86 @@ public final class VsUiDaemon {
         }
     }
 
+    private JSONObject performInjectSwipe(int display, int x1, int y1, int x2, int y2, int durMs) {
+        JSONObject res = new JSONObject();
+        synchronized (uaLock) {
+            MotionEvent down = null;
+            MotionEvent move = null;
+            MotionEvent up = null;
+            try {
+                if (uiAutomation == null) connectUiAutomation();
+                UiAutomation ua = uiAutomation;
+                if (ua == null) { res.put("ok", false); res.put("error", "no UiAutomation"); return res; }
+                int dur = Math.max(80, Math.min(durMs, 2000));
+                int steps = Math.max(6, Math.min(20, dur / 24));
+                long stepDelay = Math.max(8L, dur / (long) steps);
+                long t0 = SystemClock.uptimeMillis();
+                down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN, (float) x1, (float) y1, 0);
+                down.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (display >= 0) setEventDisplayId(down, display);
+                boolean ok = ua.injectInputEvent(down, true);
+                for (int i = 1; i <= steps && ok; i++) {
+                    SystemClock.sleep(stepDelay);
+                    float f = i / (float) steps;
+                    float cx = x1 + (x2 - x1) * f;
+                    float cy = y1 + (y2 - y1) * f;
+                    long ti = SystemClock.uptimeMillis();
+                    if (move != null) { try { move.recycle(); } catch (Throwable ignore) { } }
+                    move = MotionEvent.obtain(t0, ti, MotionEvent.ACTION_MOVE, cx, cy, 0);
+                    move.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                    if (display >= 0) setEventDisplayId(move, display);
+                    ok = ua.injectInputEvent(move, true);
+                }
+                long tEnd = SystemClock.uptimeMillis();
+                up = MotionEvent.obtain(t0, tEnd, MotionEvent.ACTION_UP, (float) x2, (float) y2, 0);
+                up.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                if (display >= 0) setEventDisplayId(up, display);
+                boolean okUp = ua.injectInputEvent(up, true);
+                res.put("ok", ok && okUp);
+                res.put("method", "inject_swipe");
+                res.put("displayId", display);
+                return res;
+            } catch (Throwable t) {
+                try { res.put("ok", false); res.put("error", String.valueOf(t)); } catch (Throwable ignore) { }
+                return res;
+            } finally {
+                if (down != null) try { down.recycle(); } catch (Throwable ignore) { }
+                if (move != null) try { move.recycle(); } catch (Throwable ignore) { }
+                if (up != null) try { up.recycle(); } catch (Throwable ignore) { }
+            }
+        }
+    }
+
+    private JSONObject performInjectKey(int display, int keyCode) {
+        JSONObject res = new JSONObject();
+        synchronized (uaLock) {
+            try {
+                if (uiAutomation == null) connectUiAutomation();
+                UiAutomation ua = uiAutomation;
+                if (ua == null) { res.put("ok", false); res.put("error", "no UiAutomation"); return res; }
+                long t0 = SystemClock.uptimeMillis();
+                android.view.KeyEvent kd = new android.view.KeyEvent(t0, t0, android.view.KeyEvent.ACTION_DOWN, keyCode, 0, 0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                if (display >= 0) setKeyDisplayId(kd, display);
+                boolean ok1 = ua.injectInputEvent(kd, true);
+                SystemClock.sleep(16L);
+                long t1 = SystemClock.uptimeMillis();
+                android.view.KeyEvent ku = new android.view.KeyEvent(t0, t1, android.view.KeyEvent.ACTION_UP, keyCode, 0, 0,
+                        android.view.KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD);
+                if (display >= 0) setKeyDisplayId(ku, display);
+                boolean ok2 = ua.injectInputEvent(ku, true);
+                res.put("ok", ok1 && ok2);
+                res.put("method", "inject_key");
+                res.put("displayId", display);
+                res.put("keycode", keyCode);
+                return res;
+            } catch (Throwable t) {
+                try { res.put("ok", false); res.put("error", String.valueOf(t)); } catch (Throwable ignore) { }
+                return res;
+            }
+        }
+    }
+
     private static void setEventDisplayId(MotionEvent ev, int displayId) {
         try {
             Method m = sSetDisplayIdMethod;
@@ -659,6 +773,18 @@ public final class VsUiDaemon {
                 m = MotionEvent.class.getMethod("setDisplayId", int.class);
                 m.setAccessible(true);
                 sSetDisplayIdMethod = m;
+            }
+            m.invoke(ev, Integer.valueOf(displayId));
+        } catch (Throwable ignore) { }
+    }
+
+    private static void setKeyDisplayId(android.view.KeyEvent ev, int displayId) {
+        try {
+            Method m = sKeySetDisplayIdMethod;
+            if (m == null) {
+                m = android.view.KeyEvent.class.getMethod("setDisplayId", int.class);
+                m.setAccessible(true);
+                sKeySetDisplayIdMethod = m;
             }
             m.invoke(ev, Integer.valueOf(displayId));
         } catch (Throwable ignore) { }

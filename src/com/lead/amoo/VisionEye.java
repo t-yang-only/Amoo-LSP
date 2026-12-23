@@ -155,7 +155,7 @@ final class VisionEye {
             return errorVision("未配置第三方视觉模型 API（base_url / model）");
         }
 
-        String dataUrl = ChatRelay.encodeScreenshotAsJpegDataUrl(imagePath, 1080, 84, true);
+        String dataUrl = ChatRelay.encodeScreenshotAsJpegDataUrl(imagePath, 960, 78, true);
         if (dataUrl == null || dataUrl.isEmpty()) {
             return errorVision("无法读取或编码截图文件: " + imagePath);
         }
@@ -173,7 +173,7 @@ final class VisionEye {
 
             JSONObject iu = new JSONObject();
             iu.put("url", dataUrl);
-            iu.put("detail", "high");
+            iu.put("detail", "auto");
             JSONObject ip = new JSONObject();
             ip.put("type", "image_url");
             ip.put("image_url", iu);
@@ -194,12 +194,12 @@ final class VisionEye {
             body.put("messages", msgs);
             body.put("stream", false);
             body.put("temperature", 0);
-            body.put("max_tokens", 2400);
-            body.put("reasoning_effort", "low");
+            body.put("max_tokens", 3200);
+            body.put("reasoning_effort", "none");
 
             String respText = "";
             int code = 0;
-            for (int attempt = 0; attempt < 2; attempt++) {
+            for (int attempt = 0; attempt < 3; attempt++) {
                 byte[] bytes = body.toString().getBytes("UTF-8");
                 conn = (HttpURLConnection) new URL(url).openConnection();
                 conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
@@ -220,9 +220,13 @@ final class VisionEye {
                 respText = readAll(in);
                 conn.disconnect();
                 conn = null;
-                if (code == 400 && attempt == 0 && body.has("reasoning_effort")
+                if (code == 400 && body.has("reasoning_effort")
                         && respText.toLowerCase(Locale.US).contains("reasoning")) {
-                    body.remove("reasoning_effort");
+                    if (attempt == 0 && "none".equals(body.optString("reasoning_effort"))) {
+                        body.put("reasoning_effort", "low");
+                    } else {
+                        body.remove("reasoning_effort");
+                    }
                     continue;
                 }
                 break;
@@ -246,7 +250,14 @@ final class VisionEye {
                 }
             }
             if ((reply == null || reply.trim().isEmpty()) && reasonFallback != null && !reasonFallback.trim().isEmpty()) {
-                reply = reasonFallback;
+                // Only salvage a valid JSON block from reasoning_content; never leak raw thinking prose into summary!
+                int s = reasonFallback.lastIndexOf('{');
+                int e = reasonFallback.lastIndexOf('}');
+                if (s >= 0 && e > s) {
+                    reply = reasonFallback.substring(s, e + 1);
+                } else {
+                    reply = "{\"page\":\"视觉识别\",\"blank\":false,\"summary\":\"视觉模型思考超时未返回结构化结果，请重试或缩小问题范围\",\"texts\":[],\"elements\":[]}";
+                }
             }
 
             int pTok = 0, cTok = 0, rTok = 0;
