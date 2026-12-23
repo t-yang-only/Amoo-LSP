@@ -110,7 +110,13 @@ final class BotStore {
                 if (m != null && msgId.equals(m.optString("id", ""))) return null;
             }
             String text = ev.optString("text", "");
+            String subject = ev.optString("subject", "");
+            // The Orca bridge renders inbox messages as "subject\n\nbody". Our outbound reply is echoed
+            // back with the bridge's default subject ("Amoo"), so match the outbox/local echo against
+            // the body (without the subject prefix) and store the body once merged.
+            String body = stripSubjectPrefix(subject, text);
             if (text.length() > MAX_TEXT_CHARS) text = text.substring(0, MAX_TEXT_CHARS) + "…";
+            if (body.length() > MAX_TEXT_CHARS) body = body.substring(0, MAX_TEXT_CHARS) + "…";
             long ts = ev.optLong("ts", 0L);
             if (ts <= 0L) ts = System.currentTimeMillis() / 1000L;
             String role = ev.optString("role", "user");
@@ -118,9 +124,11 @@ final class BotStore {
             // Echo of our own outbound reply coming back from the bridge: match the pending outbox entry
             // (same chat + text within 120s) so it is displayed once as "self" and never notified/unread.
             if (!self && "user".equals(role)) {
-                JSONObject pend = consumePendingOutbox(store, chatId, text, ts);
+                JSONObject pend = consumePendingOutbox(store, chatId, body, ts);
+                if (pend == null && !body.equals(text)) pend = consumePendingOutbox(store, chatId, text, ts);
                 if (pend != null) {
                     self = true;
+                    text = body;
                     // If we already appended an optimistic local echo ("local-…"), patch it in place
                     // instead of showing the same reply twice.
                     JSONObject local = findLocalEcho(arr, text, pend.optLong("ts", 0L), ts);
@@ -128,6 +136,7 @@ final class BotStore {
                         local.put("id", msgId);
                         local.put("ts", ts);
                         local.put("self", true);
+                        local.put("subject", "");
                         JSONObject chats0 = store.optJSONObject("chats");
                         JSONObject chat0 = chats0 == null ? null : chats0.optJSONObject(chatId);
                         if (chat0 != null && ts >= chat0.optLong("lastTs", 0L)) {
@@ -145,7 +154,7 @@ final class BotStore {
             m.put("ts", ts);
             m.put("kind", ev.optString("kind", "message"));
             m.put("msg_type", ev.optString("msg_type", ""));
-            m.put("subject", ev.optString("subject", ""));
+            m.put("subject", self ? "" : subject);
             m.put("chat_id", chatId);
             m.put("bot", bot);
             if (self) m.put("self", true);
@@ -403,6 +412,22 @@ final class BotStore {
             arr.put(o);
             while (arr.length() > 20) arr.remove(0);
         } catch (Throwable ignore) { }
+    }
+
+    /**
+     * Strips the bridge inbox "subject\n\n" prefix from an event text. The bridge builds
+     * text = subject + "\n\n" + body when a subject exists; outbound echoes carry the default
+     * subject "Amoo". Returns the original text when no subject prefix is present.
+     */
+    static String stripSubjectPrefix(String subject, String text) {
+        if (text == null) return "";
+        String s = subject == null ? "" : subject.trim();
+        if (!s.isEmpty()) {
+            if (text.equals(s)) return "";
+            if (text.startsWith(s + "\n\n")) return text.substring(s.length() + 2).trim();
+            if (text.startsWith(s + "\n")) return text.substring(s.length() + 1).trim();
+        }
+        return text;
     }
 
     private static JSONObject consumePendingOutbox(JSONObject store, String chatId, String text, long tsSec) {

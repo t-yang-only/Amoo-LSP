@@ -252,6 +252,7 @@ final class BotConnector {
             List<JSONObject> added = new ArrayList<JSONObject>();
             int n = 0;
             boolean changed = false;
+            boolean failed = false;
             synchronized (STORE_LOCK) {
                 JSONObject store = BotStore.load(storeFile(ctx));
                 if (body != null) {
@@ -271,13 +272,16 @@ final class BotConnector {
                     } else if (body.contains("401") || body.contains("unauthorized")) {
                         BotStore.touchPoll(store, System.currentTimeMillis(), "unauthorized");
                         changed = true;
+                        failed = true;
                     } else {
                         BotStore.touchPoll(store, System.currentTimeMillis(), "bad response");
                         changed = true;
+                        failed = true;
                     }
                 } else {
                     BotStore.touchPoll(store, System.currentTimeMillis(), err);
                     changed = true;
+                    failed = true;
                 }
                 if (changed) BotStore.save(storeFile(ctx), store);
                 if (n > 0) {
@@ -287,7 +291,10 @@ final class BotConnector {
                 }
             }
             if (n > 0) notifyListeners();
-            return n;
+            // Transport / auth / malformed-response failure: signal -1 so the poll loop backs off
+            // instead of hot-looping on ConnectException (which used to burn ~80% CPU and rewrite
+            // bot_store.json every few hundred ms while the bridge was unreachable).
+            return failed ? -1 : n;
         } catch (Throwable t) {
             Log.w(TAG, "pollAndStore err: " + t);
             return 0;
@@ -430,6 +437,14 @@ final class BotConnector {
         }
     }
 
+    /** Exponential backoff for consecutive failed polls: 1s, 2s, 4s, 8s, capped at 15s. */
+    static long pollBackoffMs(int consecutiveFailures) {
+        if (consecutiveFailures <= 0) return 0L;
+        int shift = Math.min(consecutiveFailures - 1, 4);
+        long ms = 1000L << shift;
+        return Math.min(ms, 15000L);
+    }
+
     static void startLoop(Context ctx) {
         synchronized (LOCK) {
             if (ctx != null) {
@@ -445,6 +460,7 @@ final class BotConnector {
             sRunning = true;
             sThread = new Thread(new Runnable() {
                 @Override public void run() {
+                    int failures = 0;
                     while (sRunning) {
                         try {
                             JSONObject cfg = CfgClient.get(app);
@@ -454,9 +470,16 @@ final class BotConnector {
                             }
                             int waitSec = 15;
                             try { waitSec = Math.max(0, Math.min(25, Integer.parseInt(Store.str(cfg, Store.K_BOT_POLL_SEC, "15").trim()))); } catch (Throwable ignore) { }
-                            pollAndStore(app, cfg, waitSec);
+                            int r = pollAndStore(app, cfg, waitSec);
+                            if (r < 0) {
+                                failures++;
+                                sleepQuiet(pollBackoffMs(failures));
+                            } else {
+                                failures = 0;
+                            }
                         } catch (Throwable t) {
-                            sleepQuiet(2000L);
+                            failures++;
+                            sleepQuiet(pollBackoffMs(failures));
                         }
                     }
                 }

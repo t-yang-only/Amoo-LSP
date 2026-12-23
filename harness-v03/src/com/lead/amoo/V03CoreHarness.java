@@ -1048,6 +1048,85 @@ public final class V03CoreHarness {
                 && BotStore.messages(st5, "botA", "cA").length() == 2,
                 "uAfterBacklog=" + uAfterBacklog + " more=" + more5 + " unread=" + BotStore.totalUnread(st5));
 
+        // ---- Requirement (3): injected prompt blocks must never render in the user bubble ----
+        String guideBlock = "<amoo_device_tools>\n本机已就绪扩展自动化控制面\n- vs_apps | vs_open | vs_see\n</amoo_device_tools>";
+        String kbBlock = "<amoo_kb_bootstrap root=\"/data/kb\" tmp=\"/tmp\">\n知识库根目录\n</amoo_kb_bootstrap>";
+        String handoffBlock = "<amoo_context_handoff>\n用户：上一轮问题\n助手：上一轮回答\n</amoo_context_handoff>";
+        String tavilyBlock = "<amoo_tavily_ready>\n本机已接入 Tavily\n</amoo_tavily_ready>";
+        String drawBlock = "<amoo_draw_ready>\n本机已接入个人生图 API\n</amoo_draw_ready>";
+        check("bot_text_plain_untouched",
+                !BotText.hasInjected("普通消息") && !BotText.hasInjected("") && !BotText.hasInjected(null)
+                && "普通消息".equals(BotText.stripInjected("普通消息"))
+                && "第一行\n第二行".equals(BotText.stripInjected("第一行\n第二行"))
+                && "<amoo_other>x</amoo_other>".equals(BotText.stripInjected("<amoo_other>x</amoo_other>"))
+                && "".equals(BotText.stripInjected(null)), "");
+        check("bot_text_strip_guide_kb",
+                BotText.hasInjected("你好\n\n" + guideBlock)
+                && "你好".equals(BotText.stripInjected("你好\n\n" + guideBlock))
+                && "你好".equals(BotText.stripInjected("你好\n\n<amoo_device_tools>\n说明\n" + kbBlock + "\n</amoo_device_tools>"))
+                && "".equals(BotText.stripInjected(guideBlock))
+                && "".equals(BotText.stripInjected(kbBlock)), BotText.stripInjected("你好\n\n" + guideBlock));
+        check("bot_text_strip_handoff_hints",
+                "问题".equals(BotText.stripInjected("问题\n\n" + handoffBlock))
+                && "第一行\n第二行".equals(BotText.stripInjected("第一行\n第二行\n\n" + handoffBlock))
+                && "搜一下".equals(BotText.stripInjected("搜一下\n\n" + tavilyBlock + "\n\n" + drawBlock))
+                && "画个猫".equals(BotText.stripInjected("画个猫\n\n" + drawBlock))
+                && "a".equals(BotText.stripInjected("a\n\n<amoo_kb_bootstrap root=\"/x\" tmp=\"/y\">\n截断的内容")), "");
+        check("bot_text_strip_truncated_and_inline",
+                "你好".equals(BotText.stripInjected("你好\n\n<amoo_kb_bootstrap root=\"/x\">\n未闭合"))
+                && "ab".equals(BotText.stripInjected("a" + guideBlock + "b"))
+                && !BotText.hasInjected(BotText.stripInjected("你好\n\n" + guideBlock + "\n\n" + handoffBlock + "\n\n" + kbBlock)), "");
+
+        // ---- Requirement (1): sidebar Bot entry pure helpers ----
+        java.util.List<String> agents = new java.util.ArrayList<String>();
+        agents.add("Amoo"); agents.add("HotAgent");
+        java.util.List<String> withBot = BotSidebar.insertAfterPrimary(agents, "Bot 会话");
+        java.util.List<String> onlyBot = BotSidebar.insertAfterPrimary(new java.util.ArrayList<String>(), "Bot 会话");
+        java.util.List<String> oneAgent = BotSidebar.insertAfterPrimary(java.util.Collections.singletonList("Amoo"), "Bot 会话");
+        check("bot_sidebar_entry_helpers",
+                BotSidebar.isSentinelId("amoo_bot") && BotSidebar.isSentinelId(" amoo_bot ") && !BotSidebar.isSentinelId("agent_bus") && !BotSidebar.isSentinelId(null)
+                && BotSidebar.shouldShowEntry(true, 0) && !BotSidebar.shouldShowEntry(false, 0) && BotSidebar.shouldShowEntry(false, 2)
+                && "Bot 会话".equals(BotSidebar.entryLabel(0))
+                && "Bot 会话 · 3 条未读".equals(BotSidebar.entryLabel(3))
+                && "Bot 会话 · 99+ 条未读".equals(BotSidebar.entryLabel(120))
+                && withBot.size() == 3 && "Amoo".equals(withBot.get(0)) && "Bot 会话".equals(withBot.get(1)) && "HotAgent".equals(withBot.get(2))
+                && onlyBot.size() == 1 && "Bot 会话".equals(onlyBot.get(0))
+                && oneAgent.size() == 2 && "Amoo".equals(oneAgent.get(0)) && "Bot 会话".equals(oneAgent.get(1))
+                && "amoo_bot".equals(BotSidebar.SENTINEL_ID) && "com.lead.amoo.BotChatActivity".equals(BotSidebar.CHAT_ACTIVITY), "");
+
+        // ---- Requirement (2): failed polls must back off exponentially (no ConnectException hot loop) ----
+        check("bot_poll_backoff",
+                BotConnector.pollBackoffMs(0) == 0L
+                && BotConnector.pollBackoffMs(1) == 1000L
+                && BotConnector.pollBackoffMs(2) == 2000L
+                && BotConnector.pollBackoffMs(3) == 4000L
+                && BotConnector.pollBackoffMs(4) == 8000L
+                && BotConnector.pollBackoffMs(5) == 15000L
+                && BotConnector.pollBackoffMs(6) == 15000L
+                && BotConnector.pollBackoffMs(99) == 15000L, "");
+
+        // ---- Requirement (2): bridge "subject\n\nbody" echo must merge with outbox/local echo ----
+        JSONObject st6 = BotStore.emptyStore();
+        long nowSec6 = 1700003000L;
+        BotStore.recordPendingOutbox(st6, "cS", "subject echo reply", nowSec6);
+        BotStore.appendLocalMessage(st6, "botA", "cS", "user", "subject echo reply", "local-777", "message", "");
+        JSONObject echoSubj = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-subj\",\"bot\":\"botA\",\"chat_id\":\"cS\",\"role\":\"user\",\"kind\":\"message\",\"msg_type\":\"handoff\",\"subject\":\"Amoo\",\"text\":\"Amoo\\n\\nsubject echo reply\",\"ts\":" + (nowSec6 + 3) + "}]}");
+        int nSubj = BotStore.ingest(st6, echoSubj);
+        JSONArray arrSubj = BotStore.messages(st6, "botA", "cS");
+        JSONObject mSubj = arrSubj.length() > 0 ? arrSubj.optJSONObject(arrSubj.length() - 1) : null;
+        check("bot_outbox_subject_echo_merge",
+                nSubj == 0 && arrSubj.length() == 1
+                && mSubj != null && "m-subj".equals(mSubj.optString("id", ""))
+                && mSubj.optBoolean("self", false)
+                && "subject echo reply".equals(mSubj.optString("text", ""))
+                && "".equals(mSubj.optString("subject", ""))
+                && BotStore.totalUnread(st6) == 0
+                && "body".equals(BotStore.stripSubjectPrefix("Amoo", "Amoo\n\nbody"))
+                && "A or B".equals(BotStore.stripSubjectPrefix("Confirm?", "Confirm?\n\nA or B"))
+                && "plain".equals(BotStore.stripSubjectPrefix("Amoo", "plain"))
+                && "x".equals(BotStore.stripSubjectPrefix("", "x")),
+                "n=" + nSubj + " len=" + arrSubj.length() + " text=" + (mSubj == null ? "null" : mSubj.optString("text", "")));
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -125,6 +125,8 @@ public class Hook implements IXposedHookLoadPackage {
         hookModel(cl);
         hookInput(cl);
         try { ChatGate.install(cl); } catch (Throwable t) { log("chatgate", t); }
+        try { BotSidebar.install(cl); } catch (Throwable t) { log("botsidebar", t); }
+        try { BotDisplayGate.install(cl); } catch (Throwable t) { log("botdisplaygate", t); }
         XposedBridge.log(TAG + ": installed");
         // At handleLoadPackage time the Application may not exist yet: resolve the context
         // inside the worker (retry), otherwise this block silently never runs.
