@@ -29,6 +29,8 @@ public class BootReceiver extends BroadcastReceiver {
                 try {
                     boolean ok = VsServer.ensureRunning(context.getApplicationContext(), 2500L);
                     Log.i(TAG, "onReceive action=" + action + " serverReady=" + ok + " port=" + VsServer.portNo());
+                    // Resume third-party bot long-polling if the user enabled it (default off)
+                    try { BotConnector.startIfEnabled(context.getApplicationContext()); } catch (Throwable ignore) { }
                 } catch (Throwable e) {
                     Log.w(TAG, "boot warm-up failed: " + e);
                 } finally {

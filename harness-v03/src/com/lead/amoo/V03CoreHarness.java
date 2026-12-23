@@ -936,6 +936,118 @@ public final class V03CoreHarness {
                 && Store.str(Store.defaultsJson(), Store.K_BOT_ENABLED, "x").equals("false")
                 && Store.str(Store.defaultsJson(), Store.K_BOT_NOTIFY_PREVIEW, "x").equals("false"), "");
 
+        // ---- Bot integration Stage 2: session list / notify dedupe / outbox echo / filters ----
+        JSONObject st2 = BotStore.emptyStore();
+        String evA = "{\"ok\":true,\"cursor\":10,\"events\":["
+                + "{\"seq\":9,\"type\":\"message\",\"msg_id\":\"n1\",\"bot\":\"botA\",\"chat_id\":\"cA\",\"chat_title\":\"Home\",\"role\":\"assistant\",\"kind\":\"message\",\"msg_type\":\"handoff\",\"subject\":\"Task one\",\"text\":\"Task one\n\nplease check\",\"ts\":1700000100},"
+                + "{\"seq\":10,\"type\":\"message\",\"msg_id\":\"n2\",\"bot\":\"botA\",\"chat_id\":\"cA\",\"role\":\"assistant\",\"kind\":\"message\",\"text\":\"follow up\",\"ts\":1700000200}]}";
+        String evB = "{\"ok\":true,\"cursor\":11,\"events\":["
+                + "{\"seq\":11,\"type\":\"message\",\"msg_id\":\"n3\",\"bot\":\"botB\",\"chat_id\":\"cB\",\"chat_title\":\"Other\",\"role\":\"user\",\"kind\":\"ask\",\"msg_type\":\"question\",\"subject\":\"Confirm?\",\"text\":\"Confirm?\n\nA or B\",\"ts\":1700000300}]}";
+        int m1 = BotConnector.ingestResponseText(st2, evA);
+        int m2 = BotConnector.ingestResponseText(st2, evB);
+        int m3 = BotConnector.ingestResponseText(st2, evA);
+        JSONArray sessList = BotStore.chatsList(st2);
+        check("bot_session_list",
+                m1 == 2 && m2 == 1 && m3 == 0
+                && sessList.length() == 2
+                && "cB".equals(sessList.optJSONObject(0).optString("id", ""))
+                && "cA".equals(sessList.optJSONObject(1).optString("id", ""))
+                && BotStore.totalUnread(st2) == 1
+                && BotStore.notificationId("cA") == BotStore.notificationId("cA")
+                && BotStore.notificationId("cA") != BotStore.notificationId("cB")
+                && BotStore.notificationId("cA") >= 0x9300 && BotStore.notificationId("cA") < 0x9B00,
+                "m1=" + m1 + " m2=" + m2 + " m3=" + m3 + " n=" + sessList.length());
+
+        // notify dedupe: per msg_id exactly once, bounded LRU, self echoes never eligible
+        StringBuilder uniqBody = new StringBuilder("{\"ok\":true,\"cursor\":20,\"events\":[");
+        for (int i = 0; i < 5; i++) {
+            if (i > 0) uniqBody.append(',');
+            uniqBody.append("{\"seq\":").append(15 + i).append(",\"type\":\"message\",\"msg_id\":\"u").append(i)
+                    .append("\",\"bot\":\"botA\",\"chat_id\":\"cU\",\"role\":\"assistant\",\"text\":\"m\",\"ts\":1700000400}");
+        }
+        uniqBody.append("]}");
+        JSONObject st3 = BotStore.emptyStore();
+        int uAdded = BotConnector.ingestResponseText(st3, uniqBody.toString());
+        boolean c1 = BotStore.claimNotify(st3, "u0");
+        boolean c2 = BotStore.claimNotify(st3, "u0");
+        boolean c3 = BotStore.claimNotify(st3, "u1");
+        boolean c4 = BotStore.claimNotify(st3, "");
+        boolean c5 = BotStore.claimNotify(st3, "u1");
+        boolean capOk = true;
+        StringBuilder capBody = new StringBuilder("{\"ok\":true,\"cursor\":40,\"events\":[");
+        for (int i = 0; i < 305; i++) {
+            if (i > 0) capBody.append(',');
+            capBody.append("{\"seq\":").append(30 + i).append(",\"type\":\"message\",\"msg_id\":\"cap").append(i)
+                    .append("\",\"bot\":\"botA\",\"chat_id\":\"cCap\",\"role\":\"assistant\",\"text\":\"m\",\"ts\":1700000500}");
+        }
+        capBody.append("]}");
+        JSONObject stCap = BotStore.emptyStore();
+        BotConnector.ingestResponseText(stCap, capBody.toString());
+        for (int i = 0; i < 305; i++) BotStore.claimNotify(stCap, "cap" + i);
+        JSONArray notifArr = stCap.optJSONArray("notified");
+        capOk = notifArr != null && notifArr.length() == BotStore.MAX_NOTIFIED_IDS;
+        check("bot_notify_dedupe",
+                uAdded == 5 && c1 && !c2 && c3 && !c4 && !c5 && capOk
+                && BotStore.isFreshForNotify(1700000000L, 1700000010L, 300L)
+                && !BotStore.isFreshForNotify(1700000000L, 1700001000L, 300L)
+                && !BotStore.isFreshForNotify(0L, 1700000000L, 300L),
+                "uAdded=" + uAdded + " c1=" + c1 + " c2=" + c2 + " capPrevOnces=" + capOk);
+
+        // notification text/title: preview switch + VISIBILITY semantics
+        JSONObject sampleMsg = new JSONObject();
+        sampleMsg.put("id", "x1"); sampleMsg.put("subject", "Task one"); sampleMsg.put("text", "Task one\n\nplease check");
+        String titlePrv = BotStore.notificationTitle("botA", "Home", true);
+        String titleHid = BotStore.notificationTitle("botA", "Home", false);
+        String txtPrv = BotStore.notificationText(sampleMsg, true, 1);
+        String txtHid = BotStore.notificationText(sampleMsg, false, 1);
+        String txtHid2 = BotStore.notificationText(sampleMsg, false, 3);
+        check("bot_notify_text",
+                "Home · botA".equals(titlePrv) && "Amoo Bot".equals(titleHid)
+                && txtPrv.contains("Task one") && txtPrv.contains("please check")
+                && "收到新消息".equals(txtHid) && txtHid2.contains("3")
+                && txtPrv.length() <= 140, titlePrv + " | " + txtPrv);
+
+        // outbox: local echo + bridge echo merge (self, no unread, no duplicate) + bot filter
+        JSONObject st4 = BotStore.emptyStore();
+        long nowSec = 1700002000L;
+        BotStore.recordPendingOutbox(st4, "cX", "my reply text", nowSec);
+        JSONObject echoLocal = BotStore.appendLocalMessage(st4, "botA", "cX", "user", "my reply text", "local-123", "message", "");
+        boolean localSelf = echoLocal != null && echoLocal.optBoolean("self", false);
+        JSONObject echoResp = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-echo\",\"bot\":\"botA\",\"chat_id\":\"cX\",\"role\":\"user\",\"text\":\"my reply text\",\"ts\":" + (nowSec + 2) + "}]}");
+        int beforeEcho = BotStore.messages(st4, "botA", "cX").length();
+        int nEcho = BotStore.ingest(st4, echoResp);
+        JSONArray afterArr = BotStore.messages(st4, "botA", "cX");
+        JSONObject finalMsg = afterArr.length() > 0 ? afterArr.optJSONObject(afterArr.length() - 1) : null;
+        check("bot_outbox_echo_merge",
+                localSelf && beforeEcho == 1 && nEcho == 0
+                && afterArr.length() == 1
+                && finalMsg != null && "m-echo".equals(finalMsg.optString("id", ""))
+                && finalMsg.optBoolean("self", false)
+                && BotStore.totalUnread(st4) == 0
+                && BotStore.botAllowed("botA", "botA, botB")
+                && BotStore.botAllowed("botA", "")
+                && !BotStore.botAllowed("botC", "botA,botB")
+                && "amoo-".equals(BotStore.makeIdemKey("c1", "hi", 1700000000000L).substring(0, 5))
+                && BotStore.makeIdemKey("c1", "hi", 1700000000000L).equals(BotStore.makeIdemKey("c1", "hi", 1700000004000L))
+                && !BotStore.makeIdemKey("c1", "hi", 1700000000000L).equals(BotStore.makeIdemKey("c1", "hi", 1700000010000L)),
+                "nEcho=" + nEcho + " len=" + afterArr.length() + " unread=" + BotStore.totalUnread(st4));
+
+        // first-sync backlog import is shown as read history (no unread storm); later arrivals still bump unread
+        JSONObject st5 = BotStore.emptyStore();
+        boolean first5 = BotStore.isFirstSync(st5);
+        BotConnector.ingestResponseText(st5, evA);
+        BotStore.suppressUnread(st5);
+        st5.put("syncedAt", 1700001000000L);
+        int uAfterBacklog = BotStore.totalUnread(st5);
+        int more5 = BotConnector.ingestResponseText(st5, evB);
+        check("bot_first_sync_read",
+                first5 && !BotStore.isFirstSync(st5)
+                && uAfterBacklog == 0 && more5 == 1
+                && BotStore.totalUnread(st5) == 1
+                && BotStore.chatsList(st5).length() == 2
+                && BotStore.messages(st5, "botA", "cA").length() == 2,
+                "uAfterBacklog=" + uAfterBacklog + " more=" + more5 + " unread=" + BotStore.totalUnread(st5));
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

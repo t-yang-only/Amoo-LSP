@@ -44,6 +44,7 @@ public class ConfigProvider extends ContentProvider {
                 return out;
             }
             if ("vs".equals(method)) {
+                try { BotConnector.startIfEnabled(getContext().getApplicationContext()); } catch (Throwable ignore) { }
                 boolean up = VsServer.isListening();
                 if (!up && getContext() != null) {
                     // 打开 Amoo 或重启手机后首次请求时，本机自动静默拉起 127.0.0.1:9100（无需电脑、不挂常驻通知）
@@ -65,6 +66,62 @@ public class ConfigProvider extends ContentProvider {
                 out.putInt("port", port);
                 out.putString("token", tok);
                 out.putBoolean("running", up);
+                return out;
+            }
+            if ("bot".equals(method)) {
+                try {
+                    android.content.Context app = getContext().getApplicationContext();
+                    boolean enabled = Store.bool(Store.toJson(sp), Store.K_BOT_ENABLED, false);
+                    int unread = 0;
+                    int chats = 0;
+                    long lastPoll = 0L;
+                    String err = "";
+                    String lastChatId = "";
+                    java.io.File f = new java.io.File(app.getFilesDir(), "bot_store.json");
+                    if (f.isFile()) {
+                        byte[] buf = new byte[(int) Math.min(f.length(), 2 * 1024 * 1024)];
+                        java.io.FileInputStream in = new java.io.FileInputStream(f);
+                        int off = 0;
+                        while (off < buf.length) {
+                            int n = in.read(buf, off, buf.length - off);
+                            if (n < 0) break;
+                            off += n;
+                        }
+                        in.close();
+                        org.json.JSONObject st = new org.json.JSONObject(new String(buf, 0, off, "UTF-8"));
+                        org.json.JSONObject ch = st.optJSONObject("chats");
+                        if (ch != null) {
+                            chats = ch.length();
+                            java.util.Iterator<String> it = ch.keys();
+                            long bestTs = 0L;
+                            while (it.hasNext()) {
+                                String k = it.next();
+                                org.json.JSONObject c = ch.optJSONObject(k);
+                                if (c == null) continue;
+                                int u = c.optInt("unread", 0);
+                                unread += u;
+                                // prefer most-recent chat with unread, else most-recent chat overall
+                                long ts = c.optLong("lastTs", 0L);
+                                boolean better = (u > 0 && (lastChatId.isEmpty() || ts > bestTs))
+                                        || (lastChatId.isEmpty() && ts > bestTs);
+                                if (better) { bestTs = ts; lastChatId = k; }
+                            }
+                        }
+                        lastPoll = st.optLong("lastPollTs", 0L);
+                        err = st.optString("lastError", "");
+                    }
+                    org.json.JSONObject res = new org.json.JSONObject();
+                    res.put("ok", true);
+                    res.put("enabled", enabled);
+                    res.put("unread", unread);
+                    res.put("chats", chats);
+                    res.put("lastPoll", lastPoll);
+                    res.put("error", err);
+                    res.put("lastChat", lastChatId);
+                    out.putString("json", res.toString());
+                } catch (Throwable t) {
+                    out.putBoolean("ok", false);
+                }
                 return out;
             }
             if ("get".equals(method)) {

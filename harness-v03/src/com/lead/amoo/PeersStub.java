@@ -48,6 +48,16 @@ final class VsServer {
     static String tokenValue() { return ""; }
 }
 
+final class BotNotifier {
+    static final String CHANNEL_ID = "amoo_bot";
+    static final int SUMMARY_ID = 0x92FF;
+    static void onNewMessages(Context ctx, org.json.JSONObject cfg, org.json.JSONObject store, java.util.List<org.json.JSONObject> added) { }
+    static void ensureChannel(Context ctx) { }
+    static void cancelChat(Context ctx, String chatId) { }
+    static void cancelAll(Context ctx, org.json.JSONObject store) { }
+    static boolean hasPermission(Context ctx) { return false; }
+}
+
 final class VsScreen {
     static final int MAX_SLOTS = 4;
     static final class ConflictOutcome {

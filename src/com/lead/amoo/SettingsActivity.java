@@ -3,7 +3,9 @@ package com.lead.amoo;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -68,6 +70,8 @@ public class SettingsActivity extends Activity {
     private TextView labCountBadge;
     private ImageView labChevron;
     private LinearLayout labBody;
+    private TextView botUnreadBadge;
+    private TextView botStatusLine;
 
     private final List<FieldBinding> fieldBindings = new ArrayList<FieldBinding>();
     private final List<SwitchBinding> switchBindings = new ArrayList<SwitchBinding>();
@@ -141,6 +145,7 @@ public class SettingsActivity extends Activity {
 
         setContentView(frame);
         JSONObject cfg = CfgClient.get(this);
+        try { BotConnector.startIfEnabled(getApplicationContext()); } catch (Throwable ignore) { }
 
         buildHeader(root);
         buildStatusStrip(root);
@@ -180,6 +185,7 @@ public class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        try { BotConnector.startIfEnabled(getApplicationContext()); } catch (Throwable ignore) { }
         refreshAll();
     }
 
@@ -694,39 +700,52 @@ public class SettingsActivity extends Activity {
 
     private void buildBotCard(LinearLayout root, JSONObject cfg) {
         LinearLayout card = card();
-        addSectionHeader(card, "第三方 Bot 接入（Orca 桥接）", null);
-        addSwitchRow(card, "启用 Bot 接入", "开启后通过 PC 侧 orca-amoo-bridge 接收/发送 Orca bot 会话消息",
+        botUnreadBadge = UiStyle.pillBadge(this, "0 未读", UiStyle.TEXT_MUTED, UiStyle.BG_CARD_ALT, UiStyle.STROKE_CARD);
+        addSectionHeader(card, "第三方 Bot 接入（Orca 桥接）", botUnreadBadge);
+        addSwitchRow(card, "启用 Bot 接入", "开启后通过 PC 侧 orca-amoo-bridge 接收/发送 Orca bot 会话消息（后台长轮询 + 系统通知）",
                 Store.K_BOT_ENABLED, false, new Runnable() {
                     @Override public void run() {
                         JSONObject cur = CfgClient.get(SettingsActivity.this);
-                        if (Store.bool(cur, Store.K_BOT_ENABLED, false)) BotConnector.startLoop(SettingsActivity.this);
-                        else BotConnector.stopLoop();
+                        if (Store.bool(cur, Store.K_BOT_ENABLED, false)) {
+                            ensureNotifyPermission();
+                            BotConnector.startLoop(SettingsActivity.this);
+                        } else {
+                            BotConnector.stopLoop();
+                            BotNotifier.cancelAll(SettingsActivity.this, BotConnector.loadStore(getApplicationContext()));
+                        }
+                        refreshBotStatus();
                     }
                 });
         addDivider(card, 10);
         addField(card, "桥接地址（Bot Base URL）", Store.K_BOT_BASE_URL, "http://<PC局域网IP>:19200", 0, false);
         addField(card, "桥接令牌（Bot Token）", Store.K_BOT_TOKEN, "bridge_config.json 中的 token",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD, true);
-        addField(card, "监听 Bot 名称（逗号分隔，留空=全部）", Store.K_BOT_NAMES, "如 ting_build", 0, false);
+        addField(card, "监听 Bot 名称（逗号分隔，留空=全部）", Store.K_BOT_NAMES, "如 my_bot", 0, false);
         addField(card, "长轮询等待秒数（0-25）", Store.K_BOT_POLL_SEC, "15", 0, false);
         addDivider(card, 8);
-        addSwitchRow(card, "接收系统通知", "新 bot 消息在状态下拉通知；需授予通知权限",
-                Store.K_BOT_NOTIFY, true, null);
-        addSwitchRow(card, "通知显示消息预览", "关闭时锁屏/通知栏仅显示「收到新消息」（VISIBILITY_PRIVATE）",
+        addSwitchRow(card, "接收系统通知", "新 bot 消息以高优先级通知（通道 amoo_bot）送达；Android 13+ 需授予通知权限",
+                Store.K_BOT_NOTIFY, true, new Runnable() {
+                    @Override public void run() {
+                        if (Store.bool(CfgClient.get(SettingsActivity.this), Store.K_BOT_NOTIFY, true)) ensureNotifyPermission();
+                    }
+                });
+        addSwitchRow(card, "通知显示消息预览", "关闭时锁屏/通知栏仅显示「收到新消息」（VISIBILITY_PRIVATE + 锁屏脱敏）",
                 Store.K_BOT_NOTIFY_PREVIEW, false, null);
 
-        TextView testBtn = new TextView(this);
-        testBtn.setText("测试连接（/ping + 鉴权）");
-        testBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        testBtn.setTypeface(UiStyle.medium());
-        testBtn.setTextColor(UiStyle.ACCENT_TEXT);
-        testBtn.setGravity(Gravity.CENTER);
-        testBtn.setPadding(dp(14), dp(12), dp(14), dp(12));
-        testBtn.setBackground(UiStyle.rippleRounded(this, UiStyle.ACCENT_SOFT, 14, UiStyle.ACCENT_STROKE, 1f, UiStyle.RIPPLE_ACCENT));
-        testBtn.setClickable(true);
-        UiStyle.applyPressScale(testBtn);
-        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(MATCH, WRAP);
-        blp.topMargin = dp(12);
+        botStatusLine = new TextView(this);
+        botStatusLine.setTextColor(UiStyle.TEXT_MUTED);
+        botStatusLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        botStatusLine.setLineSpacing(dp(2), 1f);
+        LinearLayout.LayoutParams stlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        stlp.topMargin = dp(10);
+        card.addView(botStatusLine, stlp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+        brlp.topMargin = dp(12);
+
+        TextView testBtn = botBtn("测试连接（/ping + 鉴权）", true);
         testBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 new Thread(new Runnable() {
@@ -763,9 +782,127 @@ public class SettingsActivity extends Activity {
                 }, "amoo-bot-test").start();
             }
         });
-        card.addView(testBtn, blp);
-        addNote(card, "PC 桥默认只监听回环/局域网地址（不建隧道/端口转发）；桥接端点在 D:\\moblie\\work\\orca-amoo-bridge\\bridge.py。");
+        btnRow.addView(testBtn, botBtnLp(false));
+
+        TextView openBtn = botBtn("打开 Bot 会话", false);
+        openBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                try { startActivity(new Intent(SettingsActivity.this, BotChatActivity.class)); } catch (Throwable ignore) { }
+            }
+        });
+        btnRow.addView(openBtn, botBtnLp(true));
+        card.addView(btnRow, brlp);
+
+        LinearLayout btnRow2 = new LinearLayout(this);
+        btnRow2.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams brlp2 = new LinearLayout.LayoutParams(MATCH, WRAP);
+        brlp2.topMargin = dp(8);
+
+        TextView notifyBtn = botBtn("发送测试通知", false);
+        notifyBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (!BotNotifier.hasPermission(SettingsActivity.this)) {
+                    ensureNotifyPermission();
+                    Toast.makeText(SettingsActivity.this, "请先允许通知权限，再点一次测试", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                String r = BotNotifier.showTestNotification(SettingsActivity.this, CfgClient.get(SettingsActivity.this));
+                Toast.makeText(SettingsActivity.this, r, Toast.LENGTH_SHORT).show();
+            }
+        });
+        btnRow2.addView(notifyBtn, botBtnLp(false));
+
+        TextView permBtn = botBtn("通知权限状态", false);
+        permBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean p = BotNotifier.hasPermission(SettingsActivity.this);
+                Toast.makeText(SettingsActivity.this, p ? "通知权限已授予" : "通知权限未授予（Android 13+ 需运行时允许）", Toast.LENGTH_SHORT).show();
+                if (!p) ensureNotifyPermission();
+            }
+        });
+        btnRow2.addView(permBtn, botBtnLp(true));
+        card.addView(btnRow2, brlp2);
+
+        addNote(card, "PC 桥默认只监听回环/局域网地址（不建隧道/端口转发）；PC 侧桥脚本需另行部署（接口：/ping、/bot/events、/bot/send、/bot/ask_reply）。");
         root.addView(card);
+    }
+
+    private LinearLayout.LayoutParams botBtnLp(boolean second) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+        if (second) lp.leftMargin = dp(8);
+        return lp;
+    }
+
+    private TextView botBtn(String text, boolean accent) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        tv.setTypeface(UiStyle.medium());
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setTextColor(accent ? UiStyle.ACCENT_TEXT : UiStyle.TEXT_PRIMARY);
+        tv.setPadding(dp(10), dp(11), dp(10), dp(11));
+        tv.setBackground(UiStyle.rippleRounded(this,
+                accent ? UiStyle.ACCENT_SOFT : UiStyle.BG_CARD_ALT, 14,
+                accent ? UiStyle.ACCENT_STROKE : UiStyle.STROKE_CARD, 1f,
+                accent ? UiStyle.RIPPLE_ACCENT : UiStyle.RIPPLE_LIGHT));
+        tv.setClickable(true);
+        UiStyle.applyPressScale(tv);
+        return tv;
+    }
+
+    /** Android 13+ runtime POST_NOTIFICATIONS request (for bot notifications). */
+    private void ensureNotifyPermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= 33 && !BotNotifier.hasPermission(this)) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, BotNotifier.REQ_POST_NOTIFICATIONS);
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == BotNotifier.REQ_POST_NOTIFICATIONS) {
+            boolean ok = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            Toast.makeText(this, ok ? "已授予通知权限" : "未授予通知权限：bot 消息仍会进入 Bot 会话，但不会弹出系统通知",
+                    Toast.LENGTH_LONG).show();
+            refreshBotStatus();
+        }
+    }
+
+    private void refreshBotStatus() {
+        try {
+            JSONObject cfg = CfgClient.get(this);
+            JSONObject store = BotConnector.loadStore(getApplicationContext());
+            int unread = BotStore.totalUnread(store);
+            if (botUnreadBadge != null) {
+                botUnreadBadge.setText(unread > 99 ? "99+ 未读" : (unread + " 未读"));
+                botUnreadBadge.setTextColor(unread > 0 ? UiStyle.ACCENT_DARK : UiStyle.TEXT_MUTED);
+                botUnreadBadge.setBackground(UiStyle.rounded(this,
+                        unread > 0 ? UiStyle.ACCENT : UiStyle.BG_CARD_ALT, 99,
+                        unread > 0 ? UiStyle.ACCENT : UiStyle.STROKE_CARD, 0.8f));
+            }
+            if (botStatusLine != null) {
+                boolean enabled = Store.bool(cfg, Store.K_BOT_ENABLED, false);
+                boolean notifyPerm = BotNotifier.hasPermission(this);
+                long lastPoll = store.optLong("lastPollTs", 0L);
+                String err = store.optString("lastError", "");
+                String pollTxt;
+                if (lastPoll <= 0L) pollTxt = "尚未拉取";
+                else pollTxt = ((System.currentTimeMillis() - lastPoll) / 1000L) + "s 前拉取";
+                int chats = 0;
+                try { chats = store.optJSONObject("chats") == null ? 0 : store.optJSONObject("chats").length(); } catch (Throwable ignore) { }
+                botStatusLine.setText("状态：" + (enabled ? "已启用" : "未启用")
+                        + " · 会话 " + chats + " · 游标 #" + BotStore.cursorOf(store)
+                        + " · " + pollTxt
+                        + (err.isEmpty() ? "" : (" · 错误：" + err))
+                        + "\n通知权限：" + (notifyPerm ? "已授予" : "未授予（Android 13+ 需允许）")
+                        + " · 通知开关：" + (Store.bool(cfg, Store.K_BOT_NOTIFY, true) ? "开" : "关")
+                        + " · 预览：" + (Store.bool(cfg, Store.K_BOT_NOTIFY_PREVIEW, false) ? "显示正文" : "隐藏"));
+            }
+        } catch (Throwable ignore) { }
     }
 
     // ---------------------------------------------------------------- Card 5: Collapsible Lab & VS
@@ -909,6 +1046,7 @@ public class SettingsActivity extends Activity {
             updateMediaVisibility();
             updateAiReviewVisibility();
             refreshStatus();
+            refreshBotStatus();
         } catch (Throwable ignore) {
             syncing = false;
         }
@@ -1220,6 +1358,7 @@ public class SettingsActivity extends Activity {
                 HookBridge.invalidate();
                 updateKeyBadge(badge, val);
                 refreshStatus();
+                if (key.startsWith("bot_")) refreshBotStatus();
             }
         });
         box.addView(et, new FrameLayout.LayoutParams(MATCH, WRAP));

@@ -13,7 +13,10 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Third-party Bot bridge client (Stage 1: Orca bridge mode).
@@ -31,10 +34,63 @@ import java.util.Locale;
 final class BotConnector {
     private static final String TAG = "AmooBotConnector";
     private static final Object LOCK = new Object();
+    /** Guards read-modify-write of bot_store.json across poll thread / UI thread / activity. */
+    static final Object STORE_LOCK = new Object();
     private static volatile boolean sRunning = false;
     private static Thread sThread;
+    private static volatile Context sAppCtx;
+    private static volatile boolean sKick = false;
+    private static final CopyOnWriteArrayList<Listener> sListeners = new CopyOnWriteArrayList<Listener>();
+
+    interface Listener {
+        void onBotStoreChanged();
+    }
 
     private BotConnector() { }
+
+    static void addListener(Listener l) {
+        if (l != null && !sListeners.contains(l)) sListeners.add(l);
+    }
+
+    static void removeListener(Listener l) {
+        if (l != null) sListeners.remove(l);
+    }
+
+    private static void notifyListeners() {
+        for (int i = 0; i < sListeners.size(); i++) {
+            try { sListeners.get(i).onBotStoreChanged(); } catch (Throwable ignore) { }
+        }
+    }
+
+    /** Asks the loop thread to poll immediately (e.g. after opening BotChatActivity). */
+    static void kick() {
+        sKick = true;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    Context c = sAppCtx;
+                    if (c == null) return;
+                    JSONObject cfg = CfgClient.get(c);
+                    if (!isConfigured(cfg)) return;
+                    pollAndStore(c, cfg, 0);
+                } catch (Throwable ignore) { }
+            }
+        }, "amoo-bot-kick");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    static JSONObject loadStore(Context ctx) {
+        synchronized (STORE_LOCK) {
+            return BotStore.load(storeFile(ctx));
+        }
+    }
+
+    static void saveStore(Context ctx, JSONObject store) {
+        synchronized (STORE_LOCK) {
+            BotStore.save(storeFile(ctx), store);
+        }
+    }
 
     static String stripTrailingSlash(String base) {
         String b = base == null ? "" : base.trim();
@@ -155,6 +211,89 @@ final class BotConnector {
         }
     }
 
+    /** Lightweight read for Amoo-process callers (InputUi entry row): goes through ConfigProvider's "bot"
+     * method so it reads the module process's bot_store.json without touching Amoo's own files dir. */
+    static JSONObject readBotSummary(Context ctx) {
+        try {
+            if (ctx == null) return new JSONObject();
+            android.os.Bundle b = ctx.getContentResolver().call(android.net.Uri.parse(Store.URI), "bot", null, null);
+            if (b == null) return new JSONObject();
+            String j = b.getString("json", "");
+            if (j == null || j.trim().isEmpty()) return new JSONObject();
+            return new JSONObject(j);
+        } catch (Throwable ignore) {
+            return new JSONObject();
+        }
+    }
+
+    /** One poll against the bridge: loads store, ingests events, persists, posts notifications, notifies UIs. */
+    static int pollAndStore(Context ctx, JSONObject cfg, int waitSec) {
+        if (ctx == null || cfg == null) return 0;
+        try {
+            String base = Store.str(cfg, Store.K_BOT_BASE_URL, "").trim();
+            String token = Store.str(cfg, Store.K_BOT_TOKEN, "").trim();
+            if (base.isEmpty()) return 0;
+            // 1) Read cursor under the lock, then release it for the (possibly 15s) long-poll HTTP call
+            //    so UI threads reading the store never block on network I/O.
+            int cursor;
+            synchronized (STORE_LOCK) {
+                cursor = BotStore.cursorOf(BotStore.load(storeFile(ctx)));
+            }
+            String body = null;
+            String err = "";
+            try {
+                String url = buildEventsUrl(base, cursor, 50, waitSec);
+                body = httpGet(url, token, Math.max(6000, waitSec * 1000 + 6000));
+            } catch (Throwable t) {
+                body = null;
+                err = String.valueOf(t);
+            }
+            // 2) Apply the response under the lock (re-reading the store in case the UI saved in between).
+            List<JSONObject> added = new ArrayList<JSONObject>();
+            int n = 0;
+            boolean changed = false;
+            synchronized (STORE_LOCK) {
+                JSONObject store = BotStore.load(storeFile(ctx));
+                if (body != null) {
+                    JSONObject resp = parseEventsResponse(body);
+                    if (resp != null) {
+                        boolean firstSync = BotStore.isFirstSync(store);
+                        // ingest() dedupes by msg_id and only advances cursor monotonically, so a stale
+                        // response from a concurrent kick thread can never regress or duplicate data.
+                        n = BotStore.ingest(store, resp, added);
+                        if (firstSync) {
+                            // Import backlog as read history; only messages arriving later bump unread.
+                            BotStore.suppressUnread(store);
+                            store.put("syncedAt", System.currentTimeMillis());
+                        }
+                        BotStore.touchPoll(store, System.currentTimeMillis(), "");
+                        changed = true;
+                    } else if (body.contains("401") || body.contains("unauthorized")) {
+                        BotStore.touchPoll(store, System.currentTimeMillis(), "unauthorized");
+                        changed = true;
+                    } else {
+                        BotStore.touchPoll(store, System.currentTimeMillis(), "bad response");
+                        changed = true;
+                    }
+                } else {
+                    BotStore.touchPoll(store, System.currentTimeMillis(), err);
+                    changed = true;
+                }
+                if (changed) BotStore.save(storeFile(ctx), store);
+                if (n > 0) {
+                    BotNotifier.onNewMessages(ctx, cfg, store, added);
+                    // Persist the dedupe claims (store.notified) written by the notifier.
+                    BotStore.save(storeFile(ctx), store);
+                }
+            }
+            if (n > 0) notifyListeners();
+            return n;
+        } catch (Throwable t) {
+            Log.w(TAG, "pollAndStore err: " + t);
+            return 0;
+        }
+    }
+
     /** Settings "测试连接": returns a readable JSON summary. */
     static String testConnection(Context ctx) {
         try {
@@ -174,9 +313,9 @@ final class BotConnector {
             out.put("chats", pj.optInt("chats", 0));
             out.put("lastInboxError", pj.optString("lastInboxError", ""));
             if (pj.optBoolean("ok", false)) {
-                // Authenticated probe: pull a tiny events page (cursor kept untouched beyond store cursor? use after=current)
+                // Authenticated probe: pull one events page (cursor = current store cursor, non-blocking wait=0)
                 JSONObject store = BotStore.load(storeFile(ctx));
-                String evUrl = buildEventsUrl(base, BotStore.cursorOf(store), 5, 0);
+                String evUrl = buildEventsUrl(base, BotStore.cursorOf(store), 1, 0);
                 String evBody = httpGet(evUrl, token, 5000);
                 JSONObject ev = parseEventsResponse(evBody);
                 out.put("auth_ok", ev != null);
@@ -193,23 +332,117 @@ final class BotConnector {
 
     /** Sends a user reply to a bot chat through the bridge (best-effort, returns JSON string). */
     static String sendReply(Context ctx, String chatId, String bot, String text) {
+        return sendReply(ctx, chatId, bot, text, "", "");
+    }
+
+    /**
+     * Sends a reply through POST /bot/send with idempotency key, then records the outbound text in the
+     * pending-outbox + local optimistic echo so the UI shows it immediately and the bridge's later echo
+     * is merged (not duplicated, not unread, not notified).
+     */
+    static String sendReply(Context ctx, String chatId, String bot, String text, String replyTo, String idemKey) {
         try {
+            if (ctx == null) return "{\"ok\":false,\"error\":\"no context\"}";
+            String msg = text == null ? "" : text.trim();
+            if (msg.isEmpty()) return "{\"ok\":false,\"error\":\"empty text\"}";
             JSONObject cfg = CfgClient.get(ctx);
             String base = Store.str(cfg, Store.K_BOT_BASE_URL, "").trim();
             String token = Store.str(cfg, Store.K_BOT_TOKEN, "").trim();
-            JSONObject body = BotStore.buildSendBody(chatId, bot, text, "", "amoo-" + System.currentTimeMillis());
+            if (base.isEmpty()) return "{\"ok\":false,\"error\":\"未配置 Bot 桥接地址\"}";
+            long now = System.currentTimeMillis();
+            String idem = (idemKey == null || idemKey.isEmpty()) ? BotStore.makeIdemKey(chatId, msg, now) : idemKey;
+            JSONObject body = BotStore.buildSendBody(chatId, bot, msg, replyTo, idem);
             String res = httpPost(buildSendUrl(base), token, body, 20000);
+            if (res == null) return "{\"ok\":false,\"error\":\"empty response\"}";
+            JSONObject rj = null;
+            try { rj = new JSONObject(res); } catch (Throwable ignore) { }
+            if (rj != null && rj.optBoolean("ok", false)) {
+                String mid = rj.optString("msg_id", "");
+                if (mid == null || mid.isEmpty()) mid = "local-" + now;
+                synchronized (STORE_LOCK) {
+                    JSONObject store = BotStore.load(storeFile(ctx));
+                    BotStore.recordPendingOutbox(store, chatId, msg, now / 1000L);
+                    BotStore.appendLocalMessage(store, bot, chatId, "user", msg, mid, "message", "");
+                    BotStore.save(storeFile(ctx), store);
+                }
+                notifyListeners();
+            }
+            return res;
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+        }
+    }
+
+    /** Async send used by BotChatActivity; callback receives the raw JSON result on a background thread. */
+    static void sendReplyAsync(final Context ctx, final String chatId, final String bot, final String text,
+                               final Runnable onDone) {
+        final Context app = ctx == null ? null : (ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext());
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                try { sendReply(app, chatId, bot, text); } catch (Throwable ignore) { }
+                if (onDone != null) {
+                    try { onDone.run(); } catch (Throwable ignore) { }
+                }
+            }
+        }, "amoo-bot-send");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    /** Answers a pending "ask" event via POST /bot/ask_reply (mirrors sendReply for reply_to routing). */
+    static String sendAskReply(Context ctx, String chatId, String bot, String askId, String answer) {
+        try {
+            if (ctx == null) return "{\"ok\":false,\"error\":\"no context\"}";
+            String msg = answer == null ? "" : answer.trim();
+            if (msg.isEmpty()) return "{\"ok\":false,\"error\":\"empty text\"}";
+            JSONObject cfg = CfgClient.get(ctx);
+            String base = Store.str(cfg, Store.K_BOT_BASE_URL, "").trim();
+            String token = Store.str(cfg, Store.K_BOT_TOKEN, "").trim();
+            if (base.isEmpty()) return "{\"ok\":false,\"error\":\"未配置 Bot 桥接地址\"}";
+            long now = System.currentTimeMillis();
+            JSONObject body = new JSONObject();
+            body.put("chat_id", chatId == null ? "" : chatId);
+            body.put("bot", bot == null ? "" : bot);
+            body.put("ask_id", askId == null ? "" : askId);
+            body.put("reply_to", askId == null ? "" : askId);
+            body.put("answer", msg);
+            body.put("text", msg);
+            body.put("idem_key", BotStore.makeIdemKey(chatId, msg, now));
+            String res = httpPost(stripTrailingSlash(base) + "/bot/ask_reply", token, body, 20000);
             return res == null ? "{\"ok\":false,\"error\":\"empty response\"}" : res;
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
         }
     }
 
+    /** Fetches the bridge-side chat list (GET /bot/chats) and returns it as JSON; null on error. */
+    static JSONObject fetchChats(Context ctx) {
+        try {
+            JSONObject cfg = CfgClient.get(ctx);
+            String base = Store.str(cfg, Store.K_BOT_BASE_URL, "").trim();
+            String token = Store.str(cfg, Store.K_BOT_TOKEN, "").trim();
+            if (base.isEmpty()) return null;
+            String body = httpGet(stripTrailingSlash(base) + "/bot/chats", token, 6000);
+            JSONObject o = new JSONObject(body);
+            return o.optBoolean("ok", false) ? o : null;
+        } catch (Throwable ignore) {
+            return null;
+        }
+    }
+
     static void startLoop(Context ctx) {
         synchronized (LOCK) {
+            if (ctx != null) {
+                Context a = ctx.getApplicationContext();
+                sAppCtx = a == null ? ctx : a;
+            } else if (sAppCtx == null) {
+                sAppCtx = Hook.app();
+            }
+            final Context app = sAppCtx;
+            if (app == null) return;
             if (sRunning) return;
+            BotNotifier.ensureChannel(app);
             sRunning = true;
-            final Context app = ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext();
             sThread = new Thread(new Runnable() {
                 @Override public void run() {
                     while (sRunning) {
@@ -219,11 +452,9 @@ final class BotConnector {
                                 sleepQuiet(1000L);
                                 continue;
                             }
-                            JSONObject store = BotStore.load(storeFile(app));
                             int waitSec = 15;
                             try { waitSec = Math.max(0, Math.min(25, Integer.parseInt(Store.str(cfg, Store.K_BOT_POLL_SEC, "15").trim()))); } catch (Throwable ignore) { }
-                            pollOnce(cfg, store, waitSec);
-                            BotStore.save(storeFile(app), store);
+                            pollAndStore(app, cfg, waitSec);
                         } catch (Throwable t) {
                             sleepQuiet(2000L);
                         }
@@ -233,6 +464,19 @@ final class BotConnector {
             sThread.setDaemon(true);
             sThread.start();
         }
+    }
+
+    /** Boot / install hook: start the polling loop only when the user enabled bot integration. */
+    static void startIfEnabled(Context ctx) {
+        if (ctx == null) return;
+        synchronized (LOCK) {
+            Context a = ctx.getApplicationContext();
+            sAppCtx = a == null ? ctx : a;
+        }
+        try {
+            JSONObject cfg = CfgClient.get(sAppCtx);
+            if (isConfigured(cfg)) startLoop(sAppCtx);
+        } catch (Throwable ignore) { }
     }
 
     static void stopLoop() {

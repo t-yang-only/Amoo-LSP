@@ -5,6 +5,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.DialogInterface;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -53,6 +54,9 @@ final class InputUi {
 
     static final String PKG = "com.stepos.ailauncher";
     static final String TAG_PILL = "amoo_lsp_pill";
+
+    /** Bot session entry: visible in the panel when bot integration is enabled; shows unread count. */
+    static final String TAG_BOT_ENTRY_PREFIX = "amoo_lsp_bot_entry_";
 
     private static final String[] LEVEL_KEYS   = {"off", "low", "medium", "high", "max"};
     private static final String[] LEVEL_LABELS = {"即时", "标准", "高", "极高", "Max"};
@@ -493,6 +497,19 @@ final class InputUi {
     }
 
     // ---------------------------------------------------------------- bottom sheet
+
+    /** Opens BotChatActivity from inside Amoo (must dismiss the panel first; new task from non-Activity ctx). */
+    private static void openBotChat(Context c, String chatId) {
+        try {
+            Intent it = new Intent();
+            it.setClassName("com.lead.amoo", "com.lead.amoo.BotChatActivity");
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            if (chatId != null && !chatId.isEmpty()) it.putExtra("chat_id", chatId);
+            c.startActivity(it);
+        } catch (Throwable t) {
+            HookBridge.log("InputUi.openBot", t);
+        }
+    }
 
     static void showPanel(final Activity a) {
         showPanel((Context) a, null, null);
@@ -1012,6 +1029,47 @@ final class InputUi {
             chips.addView(searchChip, c2);
 
             card.addView(chips, chlp);
+
+            // Third-party bot entry (shown only when bot integration is enabled or has unread messages)
+            try {
+                JSONObject bs = BotConnector.readBotSummary(ctx);
+                int botUnread = bs.optInt("unread", 0);
+                boolean botOn = bs.optBoolean("enabled", false) || Store.bool(c, Store.K_BOT_ENABLED, false);
+                if (botOn || botUnread > 0) {
+                    final String cid = bs.optString("lastChat", "");
+                    LinearLayout botRow = new LinearLayout(ctx);
+                    botRow.setOrientation(LinearLayout.HORIZONTAL);
+                    botRow.setGravity(Gravity.CENTER_VERTICAL);
+                    botRow.setBackground(UiStyle.rippleRounded(ctx, UiStyle.BG_CARD_ALT, 16, UiStyle.STROKE_CARD, 0.8f));
+                    botRow.setPadding(dp(ctx, 14), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10));
+                    botRow.setClickable(true);
+                    UiStyle.applyPressScale(botRow);
+                    TextView bt = new TextView(ctx);
+                    bt.setText(botUnread > 0 ? ("● Bot 会话 · " + botUnread + " 条未读") : "Bot 会话");
+                    bt.setTextColor(UiStyle.TEXT_PRIMARY);
+                    bt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+                    bt.setTypeface(UiStyle.medium());
+                    botRow.addView(bt, new LinearLayout.LayoutParams(0, WRAP, 1f));
+                    TextView go = new TextView(ctx);
+                    go.setText("打开");
+                    go.setTextColor(UiStyle.ACCENT_TEXT);
+                    go.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                    go.setTypeface(UiStyle.medium());
+                    botRow.addView(go);
+                    ImageView bchev = new ImageView(ctx);
+                    bchev.setImageDrawable(UiStyle.icon(ctx, UiStyle.ICON_CHEVRON_RIGHT, UiStyle.TEXT_SECONDARY, 15));
+                    LinearLayout.LayoutParams bclp = new LinearLayout.LayoutParams(dp(ctx, 15), dp(ctx, 15));
+                    bclp.leftMargin = dp(ctx, 4);
+                    botRow.addView(bchev, bclp);
+                    LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                    brlp.topMargin = dp(ctx, 10);
+                    card.addView(botRow, brlp);
+                    final Context fctx = ctx;
+                    botRow.setOnClickListener(new View.OnClickListener() {
+                        @Override public void onClick(View v) { openBotChat(fctx, cid); }
+                    });
+                }
+            } catch (Throwable ignore) { }
         }
 
         private void styleSegment(TextView seg, int idx, boolean active) {

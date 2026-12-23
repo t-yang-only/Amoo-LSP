@@ -54,6 +54,11 @@ final class BotStore {
      * Returns the number of newly appended messages (duplicates by msg_id/seq are skipped).
      */
     static int ingest(JSONObject store, JSONObject resp) {
+        return ingest(store, resp, null);
+    }
+
+    /** Same as ingest() but appends each newly-created message object to addedOut (for notifications). */
+    static int ingest(JSONObject store, JSONObject resp, List<JSONObject> addedOut) {
         if (store == null || resp == null) return 0;
         int added = 0;
         try {
@@ -62,7 +67,11 @@ final class BotStore {
                 for (int i = 0; i < events.length(); i++) {
                     JSONObject ev = events.optJSONObject(i);
                     if (ev == null) continue;
-                    added += applyEvent(store, ev);
+                    JSONObject made = applyEventEx(store, ev);
+                    if (made != null) {
+                        added++;
+                        if (addedOut != null) addedOut.add(made);
+                    }
                 }
             }
             int cur = resp.optInt("cursor", -1);
@@ -73,18 +82,23 @@ final class BotStore {
 
     /** Applies a single event; returns 1 if it produced a new message, 0 if duplicate/ignored. */
     static int applyEvent(JSONObject store, JSONObject ev) {
-        if (store == null || ev == null) return 0;
+        return applyEventEx(store, ev) != null ? 1 : 0;
+    }
+
+    /** Applies a single event; returns the new message object or null if duplicate/ignored. */
+    static JSONObject applyEventEx(JSONObject store, JSONObject ev) {
+        if (store == null || ev == null) return null;
         try {
             String type = ev.optString("type", "message");
-            if (!"message".equals(type) && !"ask".equals(type)) return 0;
+            if (!"message".equals(type) && !"ask".equals(type)) return null;
             String msgId = ev.optString("msg_id", "");
             if (msgId.isEmpty()) {
                 int seq = ev.optInt("seq", 0);
-                if (seq <= 0) return 0;
+                if (seq <= 0) return null;
                 msgId = "seq:" + seq;
             }
             String chatId = ev.optString("chat_id", "").trim();
-            if (chatId.isEmpty()) return 0;
+            if (chatId.isEmpty()) return null;
             String bot = ev.optString("bot", "").trim();
             String conv = conversationId(bot, chatId);
             JSONObject messages = store.optJSONObject("messages");
@@ -93,15 +107,40 @@ final class BotStore {
             if (arr == null) { arr = new JSONArray(); messages.put(conv, arr); }
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject m = arr.optJSONObject(i);
-                if (m != null && msgId.equals(m.optString("id", ""))) return 0;
+                if (m != null && msgId.equals(m.optString("id", ""))) return null;
             }
             String text = ev.optString("text", "");
             if (text.length() > MAX_TEXT_CHARS) text = text.substring(0, MAX_TEXT_CHARS) + "…";
             long ts = ev.optLong("ts", 0L);
             if (ts <= 0L) ts = System.currentTimeMillis() / 1000L;
+            String role = ev.optString("role", "user");
+            boolean self = ev.optBoolean("self", false);
+            // Echo of our own outbound reply coming back from the bridge: match the pending outbox entry
+            // (same chat + text within 120s) so it is displayed once as "self" and never notified/unread.
+            if (!self && "user".equals(role)) {
+                JSONObject pend = consumePendingOutbox(store, chatId, text, ts);
+                if (pend != null) {
+                    self = true;
+                    // If we already appended an optimistic local echo ("local-…"), patch it in place
+                    // instead of showing the same reply twice.
+                    JSONObject local = findLocalEcho(arr, text, pend.optLong("ts", 0L), ts);
+                    if (local != null) {
+                        local.put("id", msgId);
+                        local.put("ts", ts);
+                        local.put("self", true);
+                        JSONObject chats0 = store.optJSONObject("chats");
+                        JSONObject chat0 = chats0 == null ? null : chats0.optJSONObject(chatId);
+                        if (chat0 != null && ts >= chat0.optLong("lastTs", 0L)) {
+                            chat0.put("lastTs", ts);
+                            chat0.put("lastText", text.length() > 120 ? text.substring(0, 120) + "…" : text);
+                        }
+                        return null;
+                    }
+                }
+            }
             JSONObject m = new JSONObject();
             m.put("id", msgId);
-            m.put("role", ev.optString("role", "user"));
+            m.put("role", role);
             m.put("text", text);
             m.put("ts", ts);
             m.put("kind", ev.optString("kind", "message"));
@@ -109,6 +148,7 @@ final class BotStore {
             m.put("subject", ev.optString("subject", ""));
             m.put("chat_id", chatId);
             m.put("bot", bot);
+            if (self) m.put("self", true);
             arr.put(m);
             while (arr.length() > MAX_MESSAGES_PER_SESSION) arr.remove(0);
 
@@ -130,13 +170,13 @@ final class BotStore {
                 chat.put("lastTs", ts);
                 chat.put("lastText", text.length() > 120 ? text.substring(0, 120) + "…" : text);
             }
-            boolean fromAssistant = "assistant".equals(ev.optString("role", ""));
-            if (!fromAssistant) chat.put("unread", chat.optInt("unread", 0) + 1);
+            boolean fromAssistant = "assistant".equals(role);
+            if (!fromAssistant && !self) chat.put("unread", chat.optInt("unread", 0) + 1);
             chats.put(chatId, chat);
             pruneSessions(chats, messages);
-            return 1;
+            return m;
         } catch (Throwable ignore) {
-            return 0;
+            return null;
         }
     }
 
@@ -225,6 +265,200 @@ final class BotStore {
             if (idemKey != null && !idemKey.isEmpty()) b.put("idem_key", idemKey);
         } catch (Throwable ignore) { }
         return b;
+    }
+
+    // ---------------- Pure helpers for Stage 2 (list / notify / outbox) ----------------
+
+    /** Comma-separated bot filter: empty list means "all bots". */
+    static boolean botAllowed(String bot, String namesCsv) {
+        String csv = namesCsv == null ? "" : namesCsv.trim();
+        if (csv.isEmpty()) return true;
+        String b = bot == null ? "" : bot.trim();
+        String[] parts = csv.split("[,，;；\\s]+");
+        for (String p : parts) {
+            String t = p == null ? "" : p.trim();
+            if (!t.isEmpty() && t.equalsIgnoreCase(b)) return true;
+        }
+        return false;
+    }
+
+    /** Notification id namespace: 0x9300 + (hash & 0x7FF). */
+    static int notificationId(String chatId) {
+        String k = chatId == null ? "" : chatId;
+        return 0x9300 + (k.hashCode() & 0x7FF);
+    }
+
+    static final int MAX_NOTIFIED_IDS = 300;
+
+    /** Dedupe: returns true exactly once per msg_id (records it in store.notified, bounded LRU). */
+    static boolean claimNotify(JSONObject store, String msgId) {
+        if (store == null || msgId == null || msgId.trim().isEmpty()) return false;
+        String id = msgId.trim();
+        try {
+            JSONArray arr = store.optJSONArray("notified");
+            if (arr == null) { arr = new JSONArray(); store.put("notified", arr); }
+            for (int i = 0; i < arr.length(); i++) {
+                if (id.equals(arr.optString(i, ""))) return false;
+            }
+            arr.put(id);
+            while (arr.length() > MAX_NOTIFIED_IDS) arr.remove(0);
+            return true;
+        } catch (Throwable ignore) {
+            return false;
+        }
+    }
+
+    /** Only messages newer than windowSec are worth a system notification (avoids storm on first backlog sync). */
+    static boolean isFreshForNotify(long msgTsSec, long nowSec, long windowSec) {
+        if (msgTsSec <= 0L) return false;
+        return nowSec - msgTsSec <= Math.max(1L, windowSec) && msgTsSec - nowSec <= 60L;
+    }
+
+    /** Short display title for a chat/bot. */
+    static String chatTitle(JSONObject chat, String bot, String chatId) {
+        String t = chat == null ? "" : chat.optString("title", "").trim();
+        if (t.isEmpty()) t = (bot == null ? "" : bot.trim());
+        if (t.isEmpty()) t = chatId == null ? "" : chatId;
+        if (t.length() > 28) t = t.substring(0, 28) + "…";
+        return t;
+    }
+
+    static String snippet(String s, int max) {
+        String t = s == null ? "" : s.replace('\n', ' ').replace('\r', ' ').trim();
+        if (t.length() > max) t = t.substring(0, max) + "…";
+        return t;
+    }
+
+    /** Notification title. Preview off hides the chat/peer title behind the generic app label. */
+    static String notificationTitle(String bot, String chatTitle, boolean preview) {
+        if (!preview) return "Amoo Bot";
+        String t = chatTitle == null ? "" : chatTitle.trim();
+        String b = bot == null ? "" : bot.trim();
+        if (!t.isEmpty() && !b.isEmpty() && !t.equals(b)) return t + " · " + b;
+        return !t.isEmpty() ? t : (b.isEmpty() ? "Amoo Bot" : b);
+    }
+
+    /** Notification body text; preview off yields a generic one-liner. */
+    static String notificationText(JSONObject msg, boolean preview, int unreadCount) {
+        if (!preview) {
+            return unreadCount > 1 ? ("收到 " + unreadCount + " 条新消息") : "收到新消息";
+        }
+        String subj = msg == null ? "" : msg.optString("subject", "").trim();
+        String text = msg == null ? "" : msg.optString("text", "").trim();
+        String body = text;
+        if (!subj.isEmpty()) {
+            if (body.startsWith(subj)) body = body.substring(subj.length()).trim();
+            body = body.isEmpty() ? subj : (subj + " · " + body);
+        }
+        if (body.isEmpty()) body = unreadCount > 1 ? ("收到 " + unreadCount + " 条新消息") : "收到新消息";
+        return snippet(body, 120);
+    }
+
+    /** Stable idempotency key for outbound sends (same chat+text within a short window maps to the same key). */
+    static String makeIdemKey(String chatId, String text, long nowMs) {
+        String base = (chatId == null ? "" : chatId) + "|" + (text == null ? "" : text.trim());
+        long h = 1125899906842597L;
+        for (int i = 0; i < base.length(); i++) h = 31L * h + base.charAt(i);
+        return "amoo-" + Long.toHexString(h) + "-" + (nowMs / 1000L / 5L);
+    }
+
+    /** First-sync backlog import: history is shown but not counted as unread (only fresh arrivals bump unread). */
+    static void suppressUnread(JSONObject store) {
+        if (store == null) return;
+        try {
+            JSONObject chats = store.optJSONObject("chats");
+            if (chats == null) return;
+            java.util.Iterator<String> it = chats.keys();
+            while (it.hasNext()) {
+                JSONObject c = chats.optJSONObject(it.next());
+                if (c != null) c.put("unread", 0);
+            }
+        } catch (Throwable ignore) { }
+    }
+
+    static boolean isFirstSync(JSONObject store) {
+        return store == null || store.optLong("syncedAt", 0L) <= 0L;
+    }
+
+    static void touchPoll(JSONObject store, long nowMs, String err) {
+        if (store == null) return;
+        try {
+            store.put("lastPollTs", nowMs);
+            store.put("lastError", err == null ? "" : err);
+        } catch (Throwable ignore) { }
+    }
+
+    static final int OUTBOX_MATCH_WINDOW_SEC = 120;
+
+    /** Remembers an outbound reply so the bridge's echo (role=user, same text) is tagged self instead of unread. */
+    static void recordPendingOutbox(JSONObject store, String chatId, String text, long nowSec) {
+        if (store == null || chatId == null || text == null) return;
+        try {
+            JSONArray arr = store.optJSONArray("outbox");
+            if (arr == null) { arr = new JSONArray(); store.put("outbox", arr); }
+            JSONObject o = new JSONObject();
+            o.put("chat_id", chatId);
+            o.put("text", text.length() > 200 ? text.substring(0, 200) : text);
+            o.put("ts", nowSec);
+            arr.put(o);
+            while (arr.length() > 20) arr.remove(0);
+        } catch (Throwable ignore) { }
+    }
+
+    private static JSONObject consumePendingOutbox(JSONObject store, String chatId, String text, long tsSec) {
+        JSONArray arr = store.optJSONArray("outbox");
+        if (arr == null || text == null) return null;
+        String t = text.trim();
+        if (t.length() > 200) t = t.substring(0, 200);
+        try {
+            for (int i = arr.length() - 1; i >= 0; i--) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                if (!chatId.equals(o.optString("chat_id", ""))) continue;
+                if (!t.equals(o.optString("text", "").trim())) continue;
+                long d = Math.abs(tsSec - o.optLong("ts", 0L));
+                if (d > OUTBOX_MATCH_WINDOW_SEC) continue;
+                arr.remove(i);
+                return o;
+            }
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    private static JSONObject findLocalEcho(JSONArray arr, String text, long pendTsSec, long echoTsSec) {
+        try {
+            for (int i = arr.length() - 1; i >= 0; i--) {
+                JSONObject m = arr.optJSONObject(i);
+                if (m == null) continue;
+                if (!m.optBoolean("self", false)) continue;
+                if (!m.optString("id", "").startsWith("local-")) continue;
+                if (!text.trim().equals(m.optString("text", "").trim())) continue;
+                // The pending outbox entry was already time-matched by the caller; any still-pending
+                // local echo with the same text in this chat is the one to patch in place.
+                return m;
+            }
+        } catch (Throwable ignore) { }
+        return null;
+    }
+
+    /** Appends a locally-echoed outbound message (already sent through /bot/send) flagged self (no unread, no notify). */
+    static JSONObject appendLocalMessage(JSONObject store, String bot, String chatId, String role, String text, String msgId, String kind, String subject) {
+        try {
+            JSONObject ev = new JSONObject();
+            ev.put("type", "message");
+            ev.put("kind", kind == null ? "message" : kind);
+            ev.put("msg_id", msgId);
+            ev.put("bot", bot == null ? "" : bot);
+            ev.put("chat_id", chatId);
+            ev.put("role", role == null ? "user" : role);
+            ev.put("text", text == null ? "" : text);
+            ev.put("subject", subject == null ? "" : subject);
+            ev.put("ts", System.currentTimeMillis() / 1000L);
+            ev.put("self", true);
+            return applyEventEx(store, ev);
+        } catch (Throwable ignore) {
+            return null;
+        }
     }
 
     /** Loads store JSON from file (or returns empty store). */
