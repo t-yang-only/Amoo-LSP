@@ -125,6 +125,9 @@ public class Hook implements IXposedHookLoadPackage {
         hookModel(cl);
         hookInput(cl);
         try { ChatGate.install(cl); } catch (Throwable t) { log("chatgate", t); }
+        try { BotSidebar.install(cl); } catch (Throwable t) { log("botsidebar", t); }
+        try { BotNativeSession.install(cl); } catch (Throwable t) { log("botnativesession", t); }
+        try { BotDisplayGate.install(cl); } catch (Throwable t) { log("botdisplaygate", t); }
         XposedBridge.log(TAG + ": installed");
         // At handleLoadPackage time the Application may not exist yet: resolve the context
         // inside the worker (retry), otherwise this block silently never runs.
@@ -304,14 +307,32 @@ public class Hook implements IXposedHookLoadPackage {
             Class<?> activity = cls(cl, "android.app.Activity");
             int n = 0;
             for (final Method m : activity.getDeclaredMethods()) {
-                if (!"onResume".equals(m.getName()) || m.getParameterTypes().length != 0) continue;
+                if (m.getParameterTypes().length != 0) continue;
+                final boolean resume = "onResume".equals(m.getName());
+                final boolean pause = "onPause".equals(m.getName());
+                if (!resume && !pause) continue;
                 m.setAccessible(true);
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
-                    protected void afterHookedMethod(MethodHookParam param) {
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (!pause) return;
                         try {
                             Object o = param.thisObject;
-                            if (o instanceof Activity) InputUi.onActivityResumed((Activity) o);
+                            if (o instanceof Activity) BotNativeSession.onActivityPaused((Activity) o);
+                        } catch (Throwable t) {
+                            log("onPause", t);
+                        }
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        if (!resume) return;
+                        try {
+                            Object o = param.thisObject;
+                            if (o instanceof Activity) {
+                                InputUi.onActivityResumed((Activity) o);
+                                BotNativeSession.onActivityResumed((Activity) o);
+                            }
                         } catch (Throwable t) {
                             log("onResume", t);
                         }
@@ -319,7 +340,7 @@ public class Hook implements IXposedHookLoadPackage {
                 });
                 n++;
             }
-            XposedBridge.log(TAG + ": Activity.onResume hooked n=" + n);
+            XposedBridge.log(TAG + ": Activity.onResume/onPause hooked n=" + n);
         } catch (Throwable t) {
             log("hookInput onResume", t);
         }

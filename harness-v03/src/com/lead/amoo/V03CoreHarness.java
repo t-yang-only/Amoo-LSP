@@ -904,6 +904,511 @@ public final class V03CoreHarness {
                 VsCmd.isRiskyRetryTarget("立即购买", "") && VsCmd.isRiskyRetryTarget("", "提交订单")
                 && VsCmd.isRiskyRetryTarget("Confirm", "") && !VsCmd.isRiskyRetryTarget("教务入口2", "按钮"), "");
 
+        // ---- Bot integration Stage 1: events parse, cursor dedupe & session mapping ----
+        String evBody1 = "{\"ok\":true,\"cursor\":2,\"events\":["
+                + "{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m1\",\"bot\":\"ting_build\",\"chat_id\":\"c1\",\"chat_title\":\"T\",\"role\":\"user\",\"kind\":\"ask\",\"text\":\"hello\",\"ts\":1700000001},"
+                + "{\"seq\":2,\"type\":\"message\",\"msg_id\":\"m2\",\"bot\":\"ting_build\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"text\":\"world\",\"ts\":1700000002}]}";
+        JSONObject store = BotStore.emptyStore();
+        JSONObject parsedEv = BotConnector.parseEventsResponse(evBody1);
+        check("bot_events_parse",
+                parsedEv != null && parsedEv.optBoolean("ok") && parsedEv.optInt("cursor", -1) == 2
+                && parsedEv.optJSONArray("events").length() == 2
+                && BotConnector.parseEventsResponse("{\"ok\":false}") == null
+                && BotConnector.parseEventsResponse("not json") == null
+                && BotConnector.buildEventsUrl("http://127.0.0.1:19200/", 7, 50, 15)
+                        .equals("http://127.0.0.1:19200/bot/events?after=7&limit=50&wait=15"), "");
+        int n1 = BotConnector.ingestResponseText(store, evBody1);
+        int n2 = BotConnector.ingestResponseText(store, evBody1);
+        String evBody2 = "{\"ok\":true,\"cursor\":3,\"events\":[{\"seq\":3,\"type\":\"message\",\"msg_id\":\"m3\",\"bot\":\"ting_build\",\"chat_id\":\"c2\",\"role\":\"user\",\"text\":\"second chat\",\"ts\":1700000003}]}";
+        int n3 = BotConnector.ingestResponseText(store, evBody2);
+        check("bot_cursor_dedupe",
+                n1 == 2 && n2 == 0 && n3 == 1
+                && BotStore.cursorOf(store) == 3
+                && BotStore.messages(store, "ting_build", "c1").length() == 2
+                && BotStore.chatsList(store).length() == 2, "n1=" + n1 + " n2=" + n2 + " n3=" + n3 + " cur=" + BotStore.cursorOf(store));
+        check("bot_session_map",
+                "bot:ting_build:c1".equals(BotStore.conversationId("ting_build", "c1"))
+                && "bot::c1".equals(BotStore.conversationId("", "c1"))
+                && BotStore.totalUnread(store) == 2
+                && BotStore.messages(store, "ting_build", "c1").optJSONObject(0).optString("role").equals("user")
+                && BotStore.messages(store, "ting_build", "c1").optJSONObject(1).optString("role").equals("assistant")
+                && BotStore.buildSendBody("c1", "ting_build", "hi", "m1", "k1").optString("reply_to").equals("m1")
+                && Store.str(Store.defaultsJson(), Store.K_BOT_ENABLED, "x").equals("false")
+                && Store.str(Store.defaultsJson(), Store.K_BOT_NOTIFY_PREVIEW, "x").equals("false"), "");
+
+        // ---- Bot integration Stage 2: session list / notify dedupe / outbox echo / filters ----
+        JSONObject st2 = BotStore.emptyStore();
+        String evA = "{\"ok\":true,\"cursor\":10,\"events\":["
+                + "{\"seq\":9,\"type\":\"message\",\"msg_id\":\"n1\",\"bot\":\"botA\",\"chat_id\":\"cA\",\"chat_title\":\"Home\",\"role\":\"assistant\",\"kind\":\"message\",\"msg_type\":\"handoff\",\"subject\":\"Task one\",\"text\":\"Task one\n\nplease check\",\"ts\":1700000100},"
+                + "{\"seq\":10,\"type\":\"message\",\"msg_id\":\"n2\",\"bot\":\"botA\",\"chat_id\":\"cA\",\"role\":\"assistant\",\"kind\":\"message\",\"text\":\"follow up\",\"ts\":1700000200}]}";
+        String evB = "{\"ok\":true,\"cursor\":11,\"events\":["
+                + "{\"seq\":11,\"type\":\"message\",\"msg_id\":\"n3\",\"bot\":\"botB\",\"chat_id\":\"cB\",\"chat_title\":\"Other\",\"role\":\"user\",\"kind\":\"ask\",\"msg_type\":\"question\",\"subject\":\"Confirm?\",\"text\":\"Confirm?\n\nA or B\",\"ts\":1700000300}]}";
+        int m1 = BotConnector.ingestResponseText(st2, evA);
+        int m2 = BotConnector.ingestResponseText(st2, evB);
+        int m3 = BotConnector.ingestResponseText(st2, evA);
+        JSONArray sessList = BotStore.chatsList(st2);
+        check("bot_session_list",
+                m1 == 2 && m2 == 1 && m3 == 0
+                && sessList.length() == 2
+                && "cB".equals(sessList.optJSONObject(0).optString("id", ""))
+                && "cA".equals(sessList.optJSONObject(1).optString("id", ""))
+                && BotStore.totalUnread(st2) == 1
+                && BotStore.notificationId("cA") == BotStore.notificationId("cA")
+                && BotStore.notificationId("cA") != BotStore.notificationId("cB")
+                && BotStore.notificationId("cA") >= 0x9300 && BotStore.notificationId("cA") < 0x9B00,
+                "m1=" + m1 + " m2=" + m2 + " m3=" + m3 + " n=" + sessList.length());
+
+        // notify dedupe: per msg_id exactly once, bounded LRU, self echoes never eligible
+        StringBuilder uniqBody = new StringBuilder("{\"ok\":true,\"cursor\":20,\"events\":[");
+        for (int i = 0; i < 5; i++) {
+            if (i > 0) uniqBody.append(',');
+            uniqBody.append("{\"seq\":").append(15 + i).append(",\"type\":\"message\",\"msg_id\":\"u").append(i)
+                    .append("\",\"bot\":\"botA\",\"chat_id\":\"cU\",\"role\":\"assistant\",\"text\":\"m\",\"ts\":1700000400}");
+        }
+        uniqBody.append("]}");
+        JSONObject st3 = BotStore.emptyStore();
+        int uAdded = BotConnector.ingestResponseText(st3, uniqBody.toString());
+        boolean c1 = BotStore.claimNotify(st3, "u0");
+        boolean c2 = BotStore.claimNotify(st3, "u0");
+        boolean c3 = BotStore.claimNotify(st3, "u1");
+        boolean c4 = BotStore.claimNotify(st3, "");
+        boolean c5 = BotStore.claimNotify(st3, "u1");
+        boolean capOk = true;
+        StringBuilder capBody = new StringBuilder("{\"ok\":true,\"cursor\":40,\"events\":[");
+        for (int i = 0; i < 305; i++) {
+            if (i > 0) capBody.append(',');
+            capBody.append("{\"seq\":").append(30 + i).append(",\"type\":\"message\",\"msg_id\":\"cap").append(i)
+                    .append("\",\"bot\":\"botA\",\"chat_id\":\"cCap\",\"role\":\"assistant\",\"text\":\"m\",\"ts\":1700000500}");
+        }
+        capBody.append("]}");
+        JSONObject stCap = BotStore.emptyStore();
+        BotConnector.ingestResponseText(stCap, capBody.toString());
+        for (int i = 0; i < 305; i++) BotStore.claimNotify(stCap, "cap" + i);
+        JSONArray notifArr = stCap.optJSONArray("notified");
+        capOk = notifArr != null && notifArr.length() == BotStore.MAX_NOTIFIED_IDS;
+        check("bot_notify_dedupe",
+                uAdded == 5 && c1 && !c2 && c3 && !c4 && !c5 && capOk
+                && BotStore.isFreshForNotify(1700000000L, 1700000010L, 300L)
+                && !BotStore.isFreshForNotify(1700000000L, 1700001000L, 300L)
+                && !BotStore.isFreshForNotify(0L, 1700000000L, 300L),
+                "uAdded=" + uAdded + " c1=" + c1 + " c2=" + c2 + " capPrevOnces=" + capOk);
+
+        // notification text/title: preview switch + VISIBILITY semantics
+        JSONObject sampleMsg = new JSONObject();
+        sampleMsg.put("id", "x1"); sampleMsg.put("subject", "Task one"); sampleMsg.put("text", "Task one\n\nplease check");
+        String titlePrv = BotStore.notificationTitle("botA", "Home", true);
+        String titleHid = BotStore.notificationTitle("botA", "Home", false);
+        String txtPrv = BotStore.notificationText(sampleMsg, true, 1);
+        String txtHid = BotStore.notificationText(sampleMsg, false, 1);
+        String txtHid2 = BotStore.notificationText(sampleMsg, false, 3);
+        check("bot_notify_text",
+                "Home · botA".equals(titlePrv) && "Amoo Bot".equals(titleHid)
+                && txtPrv.contains("Task one") && txtPrv.contains("please check")
+                && "收到新消息".equals(txtHid) && txtHid2.contains("3")
+                && txtPrv.length() <= 140, titlePrv + " | " + txtPrv);
+
+        // outbox: local echo + bridge echo merge (self, no unread, no duplicate) + bot filter
+        JSONObject st4 = BotStore.emptyStore();
+        long nowSec = 1700002000L;
+        BotStore.recordPendingOutbox(st4, "cX", "my reply text", nowSec);
+        JSONObject echoLocal = BotStore.appendLocalMessage(st4, "botA", "cX", "user", "my reply text", "local-123", "message", "");
+        boolean localSelf = echoLocal != null && echoLocal.optBoolean("self", false);
+        JSONObject echoResp = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-echo\",\"bot\":\"botA\",\"chat_id\":\"cX\",\"role\":\"user\",\"text\":\"my reply text\",\"ts\":" + (nowSec + 2) + "}]}");
+        int beforeEcho = BotStore.messages(st4, "botA", "cX").length();
+        int nEcho = BotStore.ingest(st4, echoResp);
+        JSONArray afterArr = BotStore.messages(st4, "botA", "cX");
+        JSONObject finalMsg = afterArr.length() > 0 ? afterArr.optJSONObject(afterArr.length() - 1) : null;
+        check("bot_outbox_echo_merge",
+                localSelf && beforeEcho == 1 && nEcho == 0
+                && afterArr.length() == 1
+                && finalMsg != null && "m-echo".equals(finalMsg.optString("id", ""))
+                && finalMsg.optBoolean("self", false)
+                && BotStore.totalUnread(st4) == 0
+                && BotStore.botAllowed("botA", "botA, botB")
+                && BotStore.botAllowed("botA", "")
+                && !BotStore.botAllowed("botC", "botA,botB")
+                && "amoo-".equals(BotStore.makeIdemKey("c1", "hi", 1700000000000L).substring(0, 5))
+                && BotStore.makeIdemKey("c1", "hi", 1700000000000L).equals(BotStore.makeIdemKey("c1", "hi", 1700000004000L))
+                && !BotStore.makeIdemKey("c1", "hi", 1700000000000L).equals(BotStore.makeIdemKey("c1", "hi", 1700000010000L)),
+                "nEcho=" + nEcho + " len=" + afterArr.length() + " unread=" + BotStore.totalUnread(st4));
+
+        // outbox race: bridge echo ingested before the POST response / local echo; outbox must be consumed
+        // once, echo stored self=true with stripped subject, and hasMessage lets sendReply skip a duplicate.
+        JSONObject stRace = BotStore.emptyStore();
+        BotStore.recordPendingOutbox(stRace, "cY", "race text", nowSec);
+        JSONObject raceEcho = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-race\",\"bot\":\"botA\",\"chat_id\":\"cY\",\"role\":\"user\",\"subject\":\"Amoo\",\"text\":\"Amoo\\n\\nrace text\",\"ts\":" + (nowSec + 1) + "}]}");
+        int nRace = BotStore.ingest(stRace, raceEcho);
+        JSONObject raceMsg = BotStore.messages(stRace, "botA", "cY").optJSONObject(0);
+        JSONArray out5 = stRace.optJSONArray("outbox");
+        boolean outEmpty = out5 == null || out5.length() == 0;
+        BotStore.recordPendingOutbox(stRace, "cZ", "cancel me", nowSec);
+        BotStore.cancelPendingOutbox(stRace, "cZ", "cancel me", nowSec);
+        JSONArray out5b = stRace.optJSONArray("outbox");
+        boolean cancelOk = out5b != null && out5b.length() == 0;
+        check("bot_outbox_race_echo_first",
+                nRace == 1 && raceMsg != null && raceMsg.optBoolean("self", false)
+                && "race text".equals(raceMsg.optString("text", ""))
+                && BotStore.hasMessage(stRace, "botA", "cY", "m-race")
+                && !BotStore.hasMessage(stRace, "botA", "cY", "missing")
+                && outEmpty && cancelOk,
+                "nRace=" + nRace + " outEmpty=" + outEmpty + " cancelOk=" + cancelOk);
+
+        // first-sync backlog import is shown as read history (no unread storm); later arrivals still bump unread
+        JSONObject st5 = BotStore.emptyStore();
+        boolean first5 = BotStore.isFirstSync(st5);
+        BotConnector.ingestResponseText(st5, evA);
+        BotStore.suppressUnread(st5);
+        st5.put("syncedAt", 1700001000000L);
+        int uAfterBacklog = BotStore.totalUnread(st5);
+        int more5 = BotConnector.ingestResponseText(st5, evB);
+        check("bot_first_sync_read",
+                first5 && !BotStore.isFirstSync(st5)
+                && uAfterBacklog == 0 && more5 == 1
+                && BotStore.totalUnread(st5) == 1
+                && BotStore.chatsList(st5).length() == 2
+                && BotStore.messages(st5, "botA", "cA").length() == 2,
+                "uAfterBacklog=" + uAfterBacklog + " more=" + more5 + " unread=" + BotStore.totalUnread(st5));
+
+        // ---- Requirement (3): injected prompt blocks must never render in the user bubble ----
+        String guideBlock = "<amoo_device_tools>\n本机已就绪扩展自动化控制面\n- vs_apps | vs_open | vs_see\n</amoo_device_tools>";
+        String kbBlock = "<amoo_kb_bootstrap root=\"/data/kb\" tmp=\"/tmp\">\n知识库根目录\n</amoo_kb_bootstrap>";
+        String handoffBlock = "<amoo_context_handoff>\n用户：上一轮问题\n助手：上一轮回答\n</amoo_context_handoff>";
+        String tavilyBlock = "<amoo_tavily_ready>\n本机已接入 Tavily\n</amoo_tavily_ready>";
+        String drawBlock = "<amoo_draw_ready>\n本机已接入个人生图 API\n</amoo_draw_ready>";
+        check("bot_text_plain_untouched",
+                !BotText.hasInjected("普通消息") && !BotText.hasInjected("") && !BotText.hasInjected(null)
+                && "普通消息".equals(BotText.stripInjected("普通消息"))
+                && "第一行\n第二行".equals(BotText.stripInjected("第一行\n第二行"))
+                && "<amoo_other>x</amoo_other>".equals(BotText.stripInjected("<amoo_other>x</amoo_other>"))
+                && "".equals(BotText.stripInjected(null)), "");
+        check("bot_text_strip_guide_kb",
+                BotText.hasInjected("你好\n\n" + guideBlock)
+                && "你好".equals(BotText.stripInjected("你好\n\n" + guideBlock))
+                && "你好".equals(BotText.stripInjected("你好\n\n<amoo_device_tools>\n说明\n" + kbBlock + "\n</amoo_device_tools>"))
+                && "".equals(BotText.stripInjected(guideBlock))
+                && "".equals(BotText.stripInjected(kbBlock)), BotText.stripInjected("你好\n\n" + guideBlock));
+        check("bot_text_strip_handoff_hints",
+                "问题".equals(BotText.stripInjected("问题\n\n" + handoffBlock))
+                && "第一行\n第二行".equals(BotText.stripInjected("第一行\n第二行\n\n" + handoffBlock))
+                && "搜一下".equals(BotText.stripInjected("搜一下\n\n" + tavilyBlock + "\n\n" + drawBlock))
+                && "画个猫".equals(BotText.stripInjected("画个猫\n\n" + drawBlock))
+                && "a".equals(BotText.stripInjected("a\n\n<amoo_kb_bootstrap root=\"/x\" tmp=\"/y\">\n截断的内容")), "");
+        check("bot_text_strip_truncated_and_inline",
+                "你好".equals(BotText.stripInjected("你好\n\n<amoo_kb_bootstrap root=\"/x\">\n未闭合"))
+                && "ab".equals(BotText.stripInjected("a" + guideBlock + "b"))
+                && !BotText.hasInjected(BotText.stripInjected("你好\n\n" + guideBlock + "\n\n" + handoffBlock + "\n\n" + kbBlock)), "");
+
+        // ---- Requirement (1): sidebar Bot entry pure helpers ----
+        java.util.List<String> agents = new java.util.ArrayList<String>();
+        agents.add("Amoo"); agents.add("HotAgent");
+        java.util.List<String> withBot = BotSidebar.insertAfterPrimary(agents, "Bot 会话");
+        java.util.List<String> onlyBot = BotSidebar.insertAfterPrimary(new java.util.ArrayList<String>(), "Bot 会话");
+        java.util.List<String> oneAgent = BotSidebar.insertAfterPrimary(java.util.Collections.singletonList("Amoo"), "Bot 会话");
+        check("bot_sidebar_entry_helpers",
+                BotSidebar.isSentinelId("amoo_bot") && BotSidebar.isSentinelId(" amoo_bot ") && !BotSidebar.isSentinelId("agent_bus") && !BotSidebar.isSentinelId(null)
+                && BotSidebar.shouldShowEntry(true, 0) && !BotSidebar.shouldShowEntry(false, 0) && BotSidebar.shouldShowEntry(false, 2)
+                && "Bot 会话".equals(BotSidebar.entryLabel(0))
+                && "Bot 会话 · 3 条未读".equals(BotSidebar.entryLabel(3))
+                && "Bot 会话 · 99+ 条未读".equals(BotSidebar.entryLabel(120))
+                && withBot.size() == 3 && "Amoo".equals(withBot.get(0)) && "Bot 会话".equals(withBot.get(1)) && "HotAgent".equals(withBot.get(2))
+                && onlyBot.size() == 1 && "Bot 会话".equals(onlyBot.get(0))
+                && oneAgent.size() == 2 && "Amoo".equals(oneAgent.get(0)) && "Bot 会话".equals(oneAgent.get(1))
+                && "amoo_bot".equals(BotSidebar.SENTINEL_ID), "");
+
+        // ---- Requirement (2): failed polls must back off exponentially (no ConnectException hot loop) ----
+        check("bot_poll_backoff",
+                BotConnector.pollBackoffMs(0) == 0L
+                && BotConnector.pollBackoffMs(1) == 1000L
+                && BotConnector.pollBackoffMs(2) == 2000L
+                && BotConnector.pollBackoffMs(3) == 4000L
+                && BotConnector.pollBackoffMs(4) == 8000L
+                && BotConnector.pollBackoffMs(5) == 15000L
+                && BotConnector.pollBackoffMs(6) == 15000L
+                && BotConnector.pollBackoffMs(99) == 15000L, "");
+
+        // ---- Requirement (2): bridge "subject\n\nbody" echo must merge with outbox/local echo ----
+        JSONObject st6 = BotStore.emptyStore();
+        long nowSec6 = 1700003000L;
+        BotStore.recordPendingOutbox(st6, "cS", "subject echo reply", nowSec6);
+        BotStore.appendLocalMessage(st6, "botA", "cS", "user", "subject echo reply", "local-777", "message", "");
+        JSONObject echoSubj = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-subj\",\"bot\":\"botA\",\"chat_id\":\"cS\",\"role\":\"user\",\"kind\":\"message\",\"msg_type\":\"handoff\",\"subject\":\"Amoo\",\"text\":\"Amoo\\n\\nsubject echo reply\",\"ts\":" + (nowSec6 + 3) + "}]}");
+        int nSubj = BotStore.ingest(st6, echoSubj);
+        JSONArray arrSubj = BotStore.messages(st6, "botA", "cS");
+        JSONObject mSubj = arrSubj.length() > 0 ? arrSubj.optJSONObject(arrSubj.length() - 1) : null;
+        check("bot_outbox_subject_echo_merge",
+                nSubj == 0 && arrSubj.length() == 1
+                && mSubj != null && "m-subj".equals(mSubj.optString("id", ""))
+                && mSubj.optBoolean("self", false)
+                && "subject echo reply".equals(mSubj.optString("text", ""))
+                && "".equals(mSubj.optString("subject", ""))
+                && BotStore.totalUnread(st6) == 0
+                && "body".equals(BotStore.stripSubjectPrefix("Amoo", "Amoo\n\nbody"))
+                && "A or B".equals(BotStore.stripSubjectPrefix("Confirm?", "Confirm?\n\nA or B"))
+                && "plain".equals(BotStore.stripSubjectPrefix("Amoo", "plain"))
+                && "x".equals(BotStore.stripSubjectPrefix("", "x")),
+                "n=" + nSubj + " len=" + arrSubj.length() + " text=" + (mSubj == null ? "null" : mSubj.optString("text", "")));
+
+        // ---- Plan A native virtual Bot session: pure model / view / boundary ----
+        JSONObject nvStore = BotStore.emptyStore();
+        BotConnector.ingestResponseText(nvStore, "{\"ok\":true,\"cursor\":5,\"events\":["
+                + "{\"seq\":1,\"type\":\"message\",\"msg_id\":\"v1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"chat_title\":\"Home\",\"role\":\"user\",\"text\":\"hello\",\"ts\":1700001000},"
+                + "{\"seq\":2,\"type\":\"message\",\"msg_id\":\"v2\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"subject\":\"Task\",\"text\":\"Task\\n\\nbody\",\"ts\":1700001001},"
+                + "{\"seq\":3,\"type\":\"message\",\"msg_id\":\"v3\",\"bot\":\"botB\",\"chat_id\":\"c2\",\"chat_title\":\"Other\",\"role\":\"assistant\",\"text\":\"second\",\"ts\":1700000900}]}");
+        JSONObject nv1 = BotStore.viewJson(nvStore, "", false);
+        JSONObject nv2 = BotStore.viewJson(nvStore, "c2", true);
+        JSONObject nv3 = BotStore.viewJson(nvStore, "missing", true);
+        check("bot_native_view_isolation",
+                "c1".equals(nv1.optString("activeChat", ""))
+                && "botA".equals(nv1.optString("activeBot", ""))
+                && "Home".equals(nv1.optString("activeTitle", ""))
+                && nv1.optJSONArray("messages") != null && nv1.optJSONArray("messages").length() == 2
+                && nv1.optJSONArray("chats") != null && nv1.optJSONArray("chats").length() == 2
+                && !nv1.optBoolean("enabled", true)
+                && "c2".equals(nv2.optString("activeChat", ""))
+                && "botB".equals(nv2.optString("activeBot", ""))
+                && nv2.optJSONArray("messages") != null && nv2.optJSONArray("messages").length() == 1
+                && nv2.optBoolean("enabled", false)
+                && "c1".equals(nv3.optString("activeChat", ""))
+                && "c2".equals(BotStore.activeChatId(nvStore, "c2"))
+                && "c1".equals(BotStore.activeChatId(nvStore, "nope"))
+                && BotStore.messagesForChat(nvStore, "c2").length() == 1
+                && "bot:botA:c1".equals(BotNativeModel.sessionId("botA", "c1"))
+                && BotNativeModel.isVirtualSessionId("bot:botA:c1")
+                && !BotNativeModel.isVirtualSessionId("agent:main:abc"), "");
+
+        // view trimming: bounded count + chronological order
+        JSONObject trimStore = BotStore.emptyStore();
+        StringBuilder trimEvents = new StringBuilder("{\"ok\":true,\"cursor\":200,\"events\":[");
+        for (int i = 0; i < 120; i++) {
+            if (i > 0) trimEvents.append(',');
+            trimEvents.append("{\"seq\":").append(i + 1).append(",\"type\":\"message\",\"msg_id\":\"t").append(i)
+                    .append("\",\"bot\":\"botT\",\"chat_id\":\"cT\",\"role\":\"assistant\",\"text\":\"m").append(i)
+                    .append("\",\"ts\":").append(1700002000 + i).append("}");
+        }
+        trimEvents.append("]}");
+        BotConnector.ingestResponseText(trimStore, trimEvents.toString());
+        JSONObject tv = BotStore.viewJson(trimStore, "", true);
+        JSONArray tvMsgs = tv.optJSONArray("messages");
+        check("bot_native_view_trim_chrono",
+                tvMsgs != null && tvMsgs.length() == BotStore.MAX_VIEW_MESSAGES
+                && "t40".equals(tvMsgs.optJSONObject(0).optString("id", ""))
+                && "t119".equals(tvMsgs.optJSONObject(tvMsgs.length() - 1).optString("id", ""))
+                && tvMsgs.optJSONObject(0).optLong("ts", 0L) < tvMsgs.optJSONObject(tvMsgs.length() - 1).optLong("ts", 0L)
+                && "cT".equals(tv.optString("activeChat", "")),
+                "len=" + (tvMsgs == null ? -1 : tvMsgs.length()));
+
+        // view char budget: huge messages are trimmed from the oldest side, newest preserved
+        String big = repeat("x", 6000);
+        JSONObject bigStore = BotStore.emptyStore();
+        StringBuilder bigEvents = new StringBuilder("{\"ok\":true,\"cursor\":300,\"events\":[");
+        for (int i = 0; i < 80; i++) {
+            if (i > 0) bigEvents.append(',');
+            bigEvents.append("{\"seq\":").append(i + 1).append(",\"type\":\"message\",\"msg_id\":\"b").append(i)
+                    .append("\",\"bot\":\"botB\",\"chat_id\":\"cBig\",\"role\":\"assistant\",\"text\":\"").append(big)
+                    .append("\",\"ts\":").append(1700003000 + i).append("}");
+        }
+        bigEvents.append("]}");
+        BotConnector.ingestResponseText(bigStore, bigEvents.toString());
+        JSONObject bv = BotStore.viewJson(bigStore, "", true);
+        JSONArray bvMsgs = bv.optJSONArray("messages");
+        int bvChars = 0;
+        if (bvMsgs != null) for (int i = 0; i < bvMsgs.length(); i++) bvChars += bvMsgs.optJSONObject(i).optString("text", "").length();
+        check("bot_native_view_char_budget",
+                bvMsgs != null && bvMsgs.length() > 0 && bvMsgs.length() < BotStore.MAX_VIEW_MESSAGES
+                && "b79".equals(bvMsgs.optJSONObject(bvMsgs.length() - 1).optString("id", ""))
+                && bvChars <= BotStore.MAX_VIEW_CHARS + 64,
+                "len=" + (bvMsgs == null ? -1 : bvMsgs.length()) + " chars=" + bvChars);
+
+        // rows dedupe + display text normalization
+        JSONArray rawRows = new JSONArray();
+        rawRows.put(new JSONObject("{\"id\":\"r1\",\"role\":\"user\",\"text\":\"hi\",\"ts\":10}"));
+        rawRows.put(new JSONObject("{\"id\":\"r1\",\"role\":\"assistant\",\"text\":\"dup\",\"ts\":11}"));
+        rawRows.put(new JSONObject("{\"id\":\"\",\"role\":\"assistant\",\"subject\":\"Subj\",\"text\":\"\",\"ts\":12}"));
+        rawRows.put(new JSONObject("{\"id\":\"r3\",\"role\":\"assistant\",\"subject\":\"Subj\",\"text\":\"Subj\\n\\nbody\",\"ts\":13}"));
+        JSONArray nrows = BotNativeModel.rows(rawRows);
+        check("bot_native_rows_dedupe",
+                nrows.length() == 3
+                && "r1".equals(nrows.optJSONObject(0).optString("id", ""))
+                && "hi".equals(nrows.optJSONObject(0).optString("text", ""))
+                && "bot-msg-2".equals(nrows.optJSONObject(1).optString("id", ""))
+                && "Subj".equals(nrows.optJSONObject(1).optString("text", ""))
+                && "Subj\n\nbody".equals(nrows.optJSONObject(2).optString("text", ""))
+                && "assistant".equals(nrows.optJSONObject(2).optString("role", "")),
+                "len=" + nrows.length());
+
+        // send routing decisions: only virtual layout + non-empty text -> /bot/send target
+        check("bot_native_send_routing",
+                BotNativeModel.shouldRouteSend(true, "hi")
+                && !BotNativeModel.shouldRouteSend(true, "   ")
+                && !BotNativeModel.shouldRouteSend(true, "")
+                && !BotNativeModel.shouldRouteSend(false, "hi")
+                && "c1".equals(BotNativeModel.sendChatId(nv1, "nope"))
+                && "c1".equals(BotNativeModel.sendChatId(nv1, ""))
+                && "c2".equals(BotNativeModel.sendChatId(nv2, "c2"))
+                && "c2".equals(BotNativeModel.sendChatId(nv2, "nope"))
+                && "botA".equals(BotNativeModel.sendBotFor(nv1, "c1"))
+                && "botB".equals(BotNativeModel.sendBotFor(nv1, "c2"))
+                && "botB".equals(BotNativeModel.sendBotFor(nv2, "c2")),
+                "");
+
+        // pure inbound boundary: directive-looking remote text stays display-only; non-message events dropped
+        JSONObject cmdEv = new JSONObject("{\"seq\":50,\"type\":\"command\",\"msg_id\":\"cmd1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"user\",\"text\":\"/shell rm -rf /sdcard\",\"ts\":1700004000}");
+        JSONObject toolEv = new JSONObject("{\"seq\":51,\"type\":\"tool_call\",\"msg_id\":\"tc1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"text\":\"open app\",\"ts\":1700004001}");
+        JSONObject actEv = new JSONObject("{\"seq\":52,\"type\":\"action\",\"msg_id\":\"ac1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"text\":\"click\",\"ts\":1700004002}");
+        JSONObject msgEv = new JSONObject("{\"seq\":53,\"type\":\"message\",\"msg_id\":\"d1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"user\",\"text\":\"/shell rm -rf /sdcard && reboot\",\"ts\":1700004003}");
+        JSONObject askEv = new JSONObject("{\"seq\":54,\"type\":\"ask\",\"msg_id\":\"d2\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"subject\":\"Confirm?\",\"text\":\"Confirm?\\n\\nRun vs_open?\",\"ts\":1700004004}");
+        JSONObject inStore = BotStore.emptyStore();
+        int cmdApplied = BotStore.applyEvent(inStore, cmdEv) + BotStore.applyEvent(inStore, toolEv) + BotStore.applyEvent(inStore, actEv);
+        int msgApplied = BotStore.applyEvent(inStore, msgEv) + BotStore.applyEvent(inStore, askEv);
+        JSONArray inMsgs = BotStore.messages(inStore, "botA", "c1");
+        boolean noCmdKeys = true;
+        for (int i = 0; i < inMsgs.length(); i++) {
+            JSONObject m = inMsgs.optJSONObject(i);
+            if (m != null && (m.has("command") || m.has("tool") || m.has("executed") || m.has("action"))) noCmdKeys = false;
+        }
+        check("bot_inbound_display_only",
+                BotInbound.isDisplayOnlyEvent(msgEv) && BotInbound.isDisplayOnlyEvent(askEv)
+                && !BotInbound.isDisplayOnlyEvent(cmdEv) && !BotInbound.isDisplayOnlyEvent(toolEv) && !BotInbound.isDisplayOnlyEvent(actEv)
+                && "display_only".equals(BotInbound.disposition(msgEv)) && "ignore".equals(BotInbound.disposition(cmdEv))
+                && "display_only".equals(BotInbound.textDisposition("/shell rm -rf /sdcard"))
+                && BotInbound.boundary().contains("no-local-commands")
+                && cmdApplied == 0 && msgApplied == 2
+                && inMsgs.length() == 2
+                && "/shell rm -rf /sdcard && reboot".equals(inMsgs.optJSONObject(0).optString("text", ""))
+                && "Confirm?\n\nRun vs_open?".equals(inMsgs.optJSONObject(1).optString("text", ""))
+                && noCmdKeys,
+                "cmdApplied=" + cmdApplied + " msgApplied=" + msgApplied + " len=" + inMsgs.length());
+
+        // outbound send stays a pure bridge POST /bot/send body
+        JSONObject sb = BotStore.buildSendBody("c1", "botA", "hello", "", "k1");
+        java.util.Iterator<String> sbKeys = sb.keys();
+        java.util.List<String> sbKeyList = new java.util.ArrayList<String>();
+        while (sbKeys.hasNext()) sbKeyList.add(sbKeys.next());
+        check("bot_connector_send_pure",
+                BotConnector.buildSendUrl("http://127.0.0.1:19200/").equals("http://127.0.0.1:19200/bot/send")
+                && BotConnector.buildSendUrl("http://127.0.0.1:19200").equals("http://127.0.0.1:19200/bot/send")
+                && "a\\\"b\\\\c\\nd".equals(BotConnector.jsonEsc("a\"b\\c\nd"))
+                && sbKeyList.size() == 4
+                && sbKeyList.contains("chat_id") && sbKeyList.contains("bot") && sbKeyList.contains("text") && sbKeyList.contains("idem_key")
+                && !sb.has("command") && !sb.has("tool") && !sb.has("exec"),
+                sbKeyList.toString());
+
+        // sidebar entry routes to the native virtual session (no standalone Activity jump)
+        int startedBefore = android.content.Context.started.size();
+        try {
+            java.lang.reflect.Field tap = BotSidebar.class.getDeclaredField("sTapChatId");
+            tap.setAccessible(true);
+            tap.set(null, "c9");
+            Method lb = BotSidebar.class.getDeclaredMethod("launchBot", Context.class);
+            lb.setAccessible(true);
+            lb.invoke(null, new Context());
+        } catch (Throwable ignore) { }
+        check("bot_sidebar_native_entry",
+                BotNativeSession.openCount == 1 && "c9".equals(BotNativeSession.lastOpenChatId)
+                && android.content.Context.started.size() == startedBefore,
+                "openCount=" + BotNativeSession.openCount + " last=" + BotNativeSession.lastOpenChatId
+                        + " started=" + android.content.Context.started.size());
+
+        // ---- Cross-process native launch: one-shot token model (notification tap / Settings button) ----
+        String tokA = BotLaunch.newToken();
+        String tokB = BotLaunch.newToken();
+        check("bot_launch_token_format",
+                BotLaunch.isValidToken(tokA) && BotLaunch.isValidToken(tokB) && !tokA.equals(tokB)
+                && !BotLaunch.isValidToken(null) && !BotLaunch.isValidToken("")
+                && !BotLaunch.isValidToken("../../etc/passwd")
+                && !BotLaunch.isValidToken("0123456789abcdef0123456789ABCDEF")
+                && !BotLaunch.isValidToken("0123456789abcdef0123456789abcde")
+                && "c1".equals(BotLaunch.sanitizeChatId("  c1  "))
+                && "c1c2".equals(BotLaunch.sanitizeChatId("c1\nc2"))
+                && BotLaunch.sanitizeChatId(repeat("x", 200)).length() == BotLaunch.MAX_CHAT_ID_CHARS,
+                tokA + " / " + tokB);
+
+        JSONObject launchStore = BotStore.emptyStore();
+        long nowL = 1700010000000L;
+        BotLaunch.issue(launchStore, tokA, "c1", nowL, BotLaunch.TTL_NOTIFY_MS);
+        BotLaunch.issue(launchStore, tokB, "c2", nowL, 5000L);
+        JSONObject cA = BotLaunch.consume(launchStore, tokA, nowL + 1000L);
+        JSONObject cA2 = BotLaunch.consume(launchStore, tokA, nowL + 2000L);
+        JSONObject cB = BotLaunch.consume(launchStore, tokB, nowL + 6000L);
+        JSONObject cBad = BotLaunch.consume(launchStore, "not-a-token", nowL);
+        check("bot_launch_token_oneshot_expiry",
+                cA.optBoolean("ok", false) && "c1".equals(cA.optString("chat_id", ""))
+                && !cA2.optBoolean("ok", true) && "expired".equals(cB.optString("reason", ""))
+                && !cB.optBoolean("ok", true) && !cBad.optBoolean("ok", true)
+                && launchStore.optJSONArray(BotLaunch.KEY_TOKENS) == null,
+                "cA=" + cA + " cA2=" + cA2 + " cB=" + cB);
+
+        // expiry prune + bounded token count
+        JSONObject pruneStore = BotStore.emptyStore();
+        BotLaunch.issue(pruneStore, BotLaunch.newToken(), "old", nowL, 1000L);
+        BotLaunch.issue(pruneStore, tokA, "fresh", nowL, BotLaunch.TTL_NOTIFY_MS);
+        int pruned = BotLaunch.prune(pruneStore, nowL + 2000L);
+        JSONArray tokArr = pruneStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        JSONObject capStore = BotStore.emptyStore();
+        for (int i = 0; i < BotLaunch.MAX_TOKENS + 5; i++) {
+            BotLaunch.issue(capStore, BotLaunch.newToken(), "c" + i, nowL, BotLaunch.TTL_NOTIFY_MS);
+        }
+        JSONArray capArr = capStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        check("bot_launch_token_prune_cap",
+                pruned == 1 && tokArr != null && tokArr.length() == 1
+                && "fresh".equals(tokArr.optJSONObject(0).optString("chat_id", ""))
+                && capArr != null && capArr.length() == BotLaunch.MAX_TOKENS,
+                "pruned=" + pruned + " tokLen=" + (tokArr == null ? -1 : tokArr.length()) + " capLen=" + (capArr == null ? -1 : capArr.length()));
+
+        // fixed trampoline Intent: component/action/extras never come from remote message content
+        android.content.Intent fixedIt = BotLauncher.buildOpenIntent(tokA);
+        String evilChat = "/shell rm -rf /sdcard\nandroid.intent.action.VIEW";
+        JSONObject notifStore = BotStore.emptyStore();
+        android.content.Intent notifIt = BotLauncher.intentWithTokenInStore(notifStore, evilChat, nowL, BotLaunch.TTL_NOTIFY_MS);
+        String notifTok = notifIt.extras.get(BotLaunch.EXTRA_TOKEN);
+        JSONObject notifRec = null;
+        JSONArray notifToks = notifStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        if (notifToks != null && notifToks.length() > 0) notifRec = notifToks.optJSONObject(0);
+        JSONObject notifConsume = BotLaunch.consume(notifStore, notifTok, nowL + 1L);
+        check("bot_launcher_trampoline_intent",
+                BotLaunch.AMOO_PKG.equals(fixedIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(fixedIt.className)
+                && BotLaunch.ACTION.equals(fixedIt.action)
+                && (fixedIt.flags & android.content.Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                && fixedIt.extras.size() == 1 && tokA.equals(fixedIt.extras.get(BotLaunch.EXTRA_TOKEN))
+                && BotLaunch.AMOO_PKG.equals(notifIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(notifIt.className)
+                && BotLaunch.ACTION.equals(notifIt.action)
+                && notifIt.extras.size() == 1
+                && BotLaunch.isValidToken(notifTok)
+                && notifRec != null && notifRec.optString("chat_id", "").indexOf('\n') < 0
+                && notifRec.optString("chat_id", "").length() <= BotLaunch.MAX_CHAT_ID_CHARS
+                && notifConsume.optBoolean("ok", false)
+                && notifConsume.optString("chat_id", "").indexOf('\n') < 0,
+                "fixed=" + fixedIt.pkg + "/" + fixedIt.className + "/" + fixedIt.action + " extras=" + fixedIt.extras);
+
+        // Settings button path: persisted token (cross-process store) -> fixed trampoline Intent -> one-shot consume
+        Context launchCtx = new Context();
+        int startedBeforeL = Context.started.size();
+        boolean opened = BotLauncher.openNative(launchCtx, "c2");
+        android.content.Intent settingsIt = Context.started.size() > startedBeforeL
+                ? Context.started.get(Context.started.size() - 1) : null;
+        String settingsTok = settingsIt == null ? "" : settingsIt.extras.get(BotLaunch.EXTRA_TOKEN);
+        JSONObject persistedBefore = BotConnector.loadStore(launchCtx);
+        JSONArray persistedToks = persistedBefore.optJSONArray(BotLaunch.KEY_TOKENS);
+        JSONObject settingsConsume = BotConnector.consumeLaunchToken(launchCtx, settingsTok);
+        JSONObject settingsReplay = BotConnector.consumeLaunchToken(launchCtx, settingsTok);
+        JSONObject settingsBad = BotConnector.consumeLaunchToken(launchCtx, "00000000000000000000000000000000");
+        JSONObject persistedAfter = BotConnector.loadStore(launchCtx);
+        check("bot_launcher_settings_path",
+                opened && Context.started.size() == startedBeforeL + 1 && settingsIt != null
+                && BotLaunch.AMOO_PKG.equals(settingsIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(settingsIt.className)
+                && BotLaunch.ACTION.equals(settingsIt.action)
+                && settingsIt.extras.size() == 1 && BotLaunch.isValidToken(settingsTok)
+                && persistedToks != null && persistedToks.length() == 1
+                && settingsTok.equals(persistedToks.optJSONObject(0).optString("token", ""))
+                && settingsConsume.optBoolean("ok", false) && "c2".equals(settingsConsume.optString("chat_id", ""))
+                && !settingsReplay.optBoolean("ok", true)
+                && !settingsBad.optBoolean("ok", true)
+                && persistedAfter.optJSONArray(BotLaunch.KEY_TOKENS) == null,
+                "opened=" + opened + " consume=" + settingsConsume + " replay=" + settingsReplay);
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

@@ -45,6 +45,13 @@ public final class Store {
     public static final String K_KB_ROOT = "kb_root"; // 自定义知识库根目录（默认 /storage/emulated/0/LLM）
     public static final String K_KB_AUTO_INJECT = "kb_auto_inject"; // 对话开始自动注入知识库规范/人格/情绪/技能索引
     public static final String K_ROOT_CMD = "root_cmd"; // 高权限命令行（默认关闭：需在设置中手动开启才走 Root + Termux 工具链）
+    public static final String K_BOT_ENABLED = "bot_enabled";          // 第三方 Bot 接入总开关（默认关）
+    public static final String K_BOT_BASE_URL = "bot_base_url";        // Orca 桥接服务地址，如 http://<PC-LAN-IP>:19200
+    public static final String K_BOT_TOKEN = "bot_token";              // 桥接服务 Bearer Token
+    public static final String K_BOT_NAMES = "bot_names";              // 监听 bot 名称（逗号分隔；留空=全部）
+    public static final String K_BOT_NOTIFY = "bot_notify_enabled";    // 是否发系统通知（默认开）
+    public static final String K_BOT_NOTIFY_PREVIEW = "bot_notify_preview"; // 通知是否显示消息正文预览（默认关）
+    public static final String K_BOT_POLL_SEC = "bot_poll_sec";        // 前台长轮询等待秒数（默认 15）
 
     private Store() { }
 
@@ -90,6 +97,13 @@ public final class Store {
             o.put(K_KB_ROOT, "/storage/emulated/0/LLM");
             o.put(K_KB_AUTO_INJECT, "true");
             o.put(K_ROOT_CMD, "false");
+            o.put(K_BOT_ENABLED, "false");
+            o.put(K_BOT_BASE_URL, "");
+            o.put(K_BOT_TOKEN, "");
+            o.put(K_BOT_NAMES, "");
+            o.put(K_BOT_NOTIFY, "true");
+            o.put(K_BOT_NOTIFY_PREVIEW, "false");
+            o.put(K_BOT_POLL_SEC, "15");
         } catch (Throwable ignore) { }
         return o;
     }
@@ -138,6 +152,13 @@ public final class Store {
             o.put(K_KB_ROOT, sp.getString(K_KB_ROOT, "/storage/emulated/0/LLM"));
             o.put(K_KB_AUTO_INJECT, sp.getString(K_KB_AUTO_INJECT, "true"));
             o.put(K_ROOT_CMD, sp.getString(K_ROOT_CMD, "false"));
+            o.put(K_BOT_ENABLED, sp.getString(K_BOT_ENABLED, "false"));
+            o.put(K_BOT_BASE_URL, sp.getString(K_BOT_BASE_URL, ""));
+            o.put(K_BOT_TOKEN, sp.getString(K_BOT_TOKEN, ""));
+            o.put(K_BOT_NAMES, sp.getString(K_BOT_NAMES, ""));
+            o.put(K_BOT_NOTIFY, sp.getString(K_BOT_NOTIFY, "true"));
+            o.put(K_BOT_NOTIFY_PREVIEW, sp.getString(K_BOT_NOTIFY_PREVIEW, "false"));
+            o.put(K_BOT_POLL_SEC, sp.getString(K_BOT_POLL_SEC, "15"));
         } catch (Throwable ignore) { }
         return o;
     }

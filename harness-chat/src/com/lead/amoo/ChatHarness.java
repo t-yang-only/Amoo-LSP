@@ -6,6 +6,7 @@ import com.stepos.agentframework.adapter.coze.CozeClient;
 import com.stepos.agentframework.adapter.netcore.ApiType;
 import com.stepos.agentframework.chatcore.Configuration;
 import com.stepos.agentframework.chatcore.session.a;
+import de.robv.android.xposed.XposedBridge;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -28,8 +29,16 @@ public final class ChatHarness {
     static int fail = 0;
 
     static void check(String name, boolean ok) {
+        check(name, ok, "");
+    }
+
+    static void check(String name, boolean ok, String detail) {
         if (ok) { pass++; System.out.println("ASSERT " + name + " PASS"); }
-        else { fail++; System.out.println("ASSERT " + name + " FAIL"); }
+        else {
+            fail++;
+            System.out.println("ASSERT " + name + " FAIL");
+            if (detail != null && detail.length() > 0) System.out.println("  detail: " + detail);
+        }
     }
 
     static String buildAgentType(String seed) {
@@ -105,6 +114,41 @@ public final class ChatHarness {
         // ---- D: agent_type 空 ----
         Hook.CFG.put(Store.K_AGENT_TYPE, "");
         check("D_agentType_empty_keeps_original", "remote".equals(buildAgentType("remote")));
+
+        // ---- F: loopback relay tokenization (regression: second after-hook on CozeClient$a#b
+        //         used to be overwritten by ChatGate's hook -> missing /r/<token>/ -> VsServer 403) ----
+        Hook.CFG.put(Store.K_CHAT_ROUTE, "true");
+        Hook.CFG.put(Store.K_COZE_BASE, "http://127.0.0.1:9100/");
+        VsBridge.token = "tok123";
+        Hook.APP = new Context();
+        check("F_coze_base_tokenized", "http://127.0.0.1:9100/r/tok123/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.CFG.put(Store.K_COZE_BASE, "http://127.0.0.1:9100");
+        check("F_coze_base_tokenized_no_slash", "http://127.0.0.1:9100/r/tok123/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.CFG.put(Store.K_COZE_BASE, "http://localhost:9100/");
+        check("F_coze_base_localhost_tokenized", "http://localhost:9100/r/tok123/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.CFG.put(Store.K_COZE_BASE, "http://127.0.0.1:9100/r/existing/");
+        check("F_coze_base_token_idempotent", "http://127.0.0.1:9100/r/existing/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.CFG.put(Store.K_COZE_BASE, "https://api.coze.cn/");
+        check("F_coze_base_non_loopback_untouched", "https://api.coze.cn/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.CFG.put(Store.K_COZE_BASE, "http://127.0.0.1:9100/");
+        VsBridge.token = "";
+        check("F_coze_base_empty_token_untokenized", "http://127.0.0.1:9100/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        VsBridge.token = "tok123";
+        Hook.APP = null;
+        callK7(seedList()); // caches Context from K7.a#a(Context, config, list)
+        check("F_coze_base_ctx_fallback_k7", "http://127.0.0.1:9100/r/tok123/".equals(CozeClient.Companion.b()),
+                String.valueOf(CozeClient.Companion.b()));
+        Hook.APP = new Context();
+        check("F_single_hook_on_coze_base", XposedBridge.hookCount(CozeClient.a.class.getDeclaredMethod("b")) == 1,
+                "hooks=" + XposedBridge.hookCount(CozeClient.a.class.getDeclaredMethod("b")));
+        check("F_redact_base_masks_token", "http://127.0.0.1:9100/r/***/".equals(ChatGate.redactBase("http://127.0.0.1:9100/r/tok123/")),
+                ChatGate.redactBase("http://127.0.0.1:9100/r/tok123/"));
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

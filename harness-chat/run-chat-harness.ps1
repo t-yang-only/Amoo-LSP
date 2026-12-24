@@ -37,6 +37,18 @@ foreach ($k in $keys) {
 Write-Output ("KEY_CHECK drift=" + $drift)
 if ($drift -gt 0) { exit 1 }
 
+# ---------- 元检查 2：Coze base hook 必须唯一（RouteThinkGate 不得再挂第二个 after hook） ----------
+# 回归背景：两个 after hook 同时改 CozeClient$a#b() 时，LSPosed 逆序执行会让先注册的
+# ChatGate.hookCozeBase 最后运行并覆盖掉 /r/<token>/ 前缀，导致 VsServer 中继 403。
+$realRoute = Join-Path $mod "src\com\lead\amoo\RouteThinkGate.java"
+$routeSrc = Get-Content $realRoute -Encoding UTF8 -Raw
+$routeCode = (($routeSrc -split "`r?`n") | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+if ($routeCode -match 'hookCozeBaseAuth' -or $routeCode -match 'CozeClient\$a') {
+    Write-Output "DUAL_COZE_BASE_HOOK"
+    exit 1
+}
+Write-Output "COZE_BASE_HOOK_UNIQUE ok"
+
 $work = Join-Path $env:TEMP ("amoo_chat_" + (Get-Date -Format "yyyyMMdd_HHmmss"))
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
