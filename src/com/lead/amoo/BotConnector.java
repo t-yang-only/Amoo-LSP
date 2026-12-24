@@ -62,7 +62,7 @@ final class BotConnector {
         }
     }
 
-    /** Asks the loop thread to poll immediately (e.g. after opening BotChatActivity). */
+    /** Asks the loop thread to poll immediately (e.g. after opening the native Bot session). */
     static void kick() {
         sKick = true;
         Thread t = new Thread(new Runnable() {
@@ -110,6 +110,40 @@ final class BotConnector {
             }
         }
         return sb.toString();
+    }
+
+    /** Issues and persists a one-shot launch token (module store); returns "" on failure. */
+    static String issueLaunchToken(Context ctx, String chatId, long ttlMs) {
+        if (ctx == null) return "";
+        try {
+            String token = BotLaunch.newToken();
+            synchronized (STORE_LOCK) {
+                JSONObject store = BotStore.load(storeFile(ctx));
+                BotLaunch.issue(store, token, chatId, System.currentTimeMillis(), ttlMs);
+                BotStore.save(storeFile(ctx), store);
+            }
+            return token;
+        } catch (Throwable t) {
+            Log.w(TAG, "issueLaunchToken err: " + t);
+            return "";
+        }
+    }
+
+    /** Consumes a one-shot launch token from the module store (called by ConfigProvider in the module process). */
+    static JSONObject consumeLaunchToken(Context ctx, String token) {
+        JSONObject out = new JSONObject();
+        try {
+            out.put("ok", false);
+            if (ctx == null || token == null || token.trim().isEmpty()) return out;
+            synchronized (STORE_LOCK) {
+                JSONObject store = BotStore.load(storeFile(ctx));
+                JSONObject res = BotLaunch.consume(store, token.trim(), System.currentTimeMillis());
+                BotStore.save(storeFile(ctx), store);
+                return res;
+            }
+        } catch (Throwable t) {
+            return out;
+        }
     }
 
     /** Tells Amoo-process observers (native virtual Bot session / sidebar) that bot_store.json changed. */
@@ -410,7 +444,7 @@ final class BotConnector {
         }
     }
 
-    /** Async send used by BotChatActivity; callback receives the raw JSON result on a background thread. */
+    /** Async send used by the legacy unexported viewer; callback receives the raw JSON result on a background thread. */
     static void sendReplyAsync(final Context ctx, final String chatId, final String bot, final String text,
                                final Runnable onDone) {
         final Context app = ctx == null ? null : (ctx.getApplicationContext() == null ? ctx : ctx.getApplicationContext());

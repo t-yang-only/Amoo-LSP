@@ -178,6 +178,18 @@ public class ConfigProvider extends ContentProvider {
                 }
                 return out;
             }
+            if ("bot_consume_launch".equals(method)) {
+                try {
+                    android.content.Context app = getContext().getApplicationContext();
+                    String token = arg == null ? "" : arg.trim();
+                    org.json.JSONObject res = BotConnector.consumeLaunchToken(app, token);
+                    out.putString("json", res.toString());
+                    out.putBoolean("ok", res.optBoolean("ok", false));
+                } catch (Throwable t) {
+                    out.putBoolean("ok", false);
+                }
+                return out;
+            }
             if ("get".equals(method)) {
                 out.putString("json", Store.toJson(sp).toString());
                 return out;

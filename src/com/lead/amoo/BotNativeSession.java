@@ -42,8 +42,11 @@ import de.robv.android.xposed.XposedBridge;
  * How it works (evidence: decompiled 1.0.5 / 1.0.6 Amoo chat stack):
  *   1. Entry (sidebar row / input panel) calls {@link #open(Context, String)}, which reuses the live
  *      ChatActivity and invokes ChatActivity.he(SENTINEL_ID, "", "Bot 会话") — the same native
- *      agent-switch entry real agents use. It does NOT touch Store.K_MODEL or the third-party
- *      ChatGate/RouteThinkGate chain.
+ *      agent-switch entry real agents use. Notification tap / Settings button run in the module
+ *      process: they start Amoo's exported TestSpaceDeepLinkActivity trampoline with a one-shot
+ *      token (BotLauncher/BotLaunch), and {@link #tryHandleBotLaunch(Activity)} consumes the token via
+ *      ConfigProvider and opening ChatActivity with sentinel extras (cold and warm).
+ *      It does NOT touch Store.K_MODEL or the third-party ChatGate/RouteThinkGate chain.
  *   2. Session creation for the sentinel is suppressed at SessionHandler.C1 / AgentSession.K0, so no
  *      cloud session or agent conversation is ever created for the virtual Bot session.
  *   3. ChatFragment.Z0 -> AgentChatLayout.n6/o6 resets the native layout and calls handler.C1; we hook
@@ -63,6 +66,7 @@ final class BotNativeSession {
     private static final String TAG = "AmooBotNative";
     private static final String AMOO_PKG = "com.stepos.ailauncher";
     private static final String CLS_CHAT_ACTIVITY = "com.stepos.ailauncher.chat.activity.ChatActivity";
+    private static final String CLS_TRAMPOLINE = "com.stepos.ailauncher.chat.activity.TestSpaceDeepLinkActivity";
     private static final String CLS_SESSION_HANDLER = "com.stepos.agentframework.chatcore.SessionHandler";
     private static final String CLS_AGENT_SESSION = "com.stepos.agentframework.chatcore.session.AgentSession";
     private static final String CLS_SEND_G = "com.stepos.agentframework.chatcore.send.g";
@@ -138,6 +142,7 @@ final class BotNativeSession {
         try { hookChatFragment(cl); } catch (Throwable t) { Hook.log(TAG + ".hookChatFragment", t); }
         try { hookChatView(cl); } catch (Throwable t) { Hook.log(TAG + ".hookChatView", t); }
         try { hookDisplayCallbacks(cl); } catch (Throwable t) { Hook.log(TAG + ".hookDisplayCallbacks", t); }
+        try { hookTrampoline(cl); } catch (Throwable t) { Hook.log(TAG + ".hookTrampoline", t); }
         try { ensureObserver(Hook.app()); } catch (Throwable t) { Hook.log(TAG + ".observer", t); }
         try { XposedBridge.log("AmooLsp: bot native session hooks installed"); } catch (Throwable ignore) { }
     }
@@ -314,7 +319,7 @@ final class BotNativeSession {
 
     // ---------------------------------------------------------------- entry
 
-    /** Opens the native virtual Bot session inside Amoo (or the unexposed fallback viewer if Amoo is unavailable). */
+    /** Opens the native virtual Bot session inside Amoo (reuses a live ChatActivity or starts one with the sentinel). */
     static void open(Context ctx, String chatId) {
         try {
             Context app = ctx != null ? ctx.getApplicationContext() : null;
@@ -330,11 +335,14 @@ final class BotNativeSession {
                 Hook.event("bot native open via ChatActivity.he chat=" + pref);
                 return;
             }
-            if (startChatActivity(app)) {
+            // Prefer an Activity context (e.g. the trampoline Activity) so the start is a foreground
+            // activity launch; fall back to the application context with NEW_TASK.
+            Context starter = (ctx instanceof Activity) ? ctx : app;
+            if (startChatActivity(starter)) {
                 Hook.event("bot native open via ChatActivity intent chat=" + pref);
                 return;
             }
-            openFallback(app, pref);
+            Hook.event("bot native open failed: no native ChatActivity entry");
         } catch (Throwable t) {
             Hook.log(TAG + ".open", t);
         }
@@ -365,16 +373,95 @@ final class BotNativeSession {
         } catch (Throwable ignore) { }
     }
 
-    private static void openFallback(Context app, String pref) {
+    /**
+     * Hooks Amoo's exported TestSpaceDeepLinkActivity, used as a no-UI trampoline by the module
+     * process (notification tap / Settings button). The original onCreate only acts when a data URI
+     * is present; our Intent has no data URI, so even if this hook is absent the activity finishes
+     * harmlessly with no side effect.
+     */
+    private static void hookTrampoline(ClassLoader cl) throws Throwable {
+        Class<?> t = Class.forName(CLS_TRAMPOLINE, false, cl);
+        Method onCreate = declared(t, "onCreate", Bundle.class);
+        if (onCreate == null) {
+            Hook.event("bot native trampoline onCreate not found");
+            return;
+        }
+        XposedBridge.hookMethod(onCreate, new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam p) {
+                try {
+                    Object thiz = p.thisObject;
+                    if (thiz instanceof Activity) tryHandleBotLaunch((Activity) thiz);
+                } catch (Throwable t) {
+                    Hook.log(TAG + ".trampoline", t);
+                }
+            }
+        });
+        try { XposedBridge.log("AmooLsp: bot native trampoline hook installed"); } catch (Throwable ignore) { }
+    }
+
+    /**
+     * Consumes the one-shot launch token carried by the trampoline Intent (via ConfigProvider, in
+     * the module process) and opens the native virtual Bot session. Remote bot text is never part
+     * of this Intent; only the token and the sanitized chat_id stored module-side are used.
+     */
+    static boolean tryHandleBotLaunch(Activity act) {
+        if (act == null) return false;
+        Intent it = null;
+        try { it = act.getIntent(); } catch (Throwable ignore) { }
+        if (it == null) return false;
+        String action = null;
+        try { action = it.getAction(); } catch (Throwable ignore) { }
+        if (!BotLaunch.ACTION.equals(action)) return false;
+        String token = "";
+        try { token = it.getStringExtra(BotLaunch.EXTRA_TOKEN); } catch (Throwable ignore) { }
+        if (!BotLaunch.isValidToken(token)) {
+            Hook.event("bot native launch ignored: invalid token");
+            return false;
+        }
+        Context app = null;
+        try { app = act.getApplicationContext(); } catch (Throwable ignore) { }
+        if (app != null) {
+            sAppCtx = app;
+            ensureObserver(app);
+        }
+        Bundle res = callProvider(BotLaunch.PROVIDER_METHOD, token, null);
+        String js = res == null ? "" : res.getString("json", "");
+        JSONObject o = null;
+        try { o = new JSONObject(js); } catch (Throwable ignore) { }
+        if (o == null || !o.optBoolean("ok", false)) {
+            Hook.event("bot native launch rejected token");
+            return false;
+        }
+        String chatId = o.optString("chat_id", "");
+        Hook.event("bot native launch consumed chat=" + chatId);
+        openFromTrampoline(act, chatId);
+        return true;
+    }
+
+    /**
+     * Notification tap / Settings path: the trampoline Activity is on top and about to finish, so
+     * always start ChatActivity with the sentinel launch extras (cold and warm) instead of calling
+     * he() on a possibly paused ChatActivity.
+     */
+    private static void openFromTrampoline(Activity act, String chatId) {
+        if (act == null) return;
         try {
-            Intent it = new Intent();
-            it.setClassName(BotSidebar.MODULE_PKG, BotSidebar.CHAT_ACTIVITY);
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            if (!pref.isEmpty()) it.putExtra("chat_id", pref);
-            app.startActivity(it);
-            Hook.event("bot native open fallback -> BotChatActivity");
+            Context app = act.getApplicationContext();
+            if (app == null) app = Hook.app();
+            if (app != null) {
+                sAppCtx = app;
+                ensureObserver(app);
+            }
+            String pref = chatId == null ? "" : chatId.trim();
+            if (!pref.isEmpty()) sActiveChat = pref;
+            BotSidebar.invalidateSummary();
+            if (startChatActivity(act)) {
+                Hook.event("bot native trampoline open via ChatActivity intent chat=" + pref);
+            } else {
+                Hook.event("bot native trampoline open failed");
+            }
         } catch (Throwable t) {
-            Hook.log(TAG + ".fallback", t);
+            Hook.log(TAG + ".openFromTrampoline", t);
         }
     }
 
@@ -434,7 +521,15 @@ final class BotNativeSession {
         }
     }
 
-    private static boolean startChatActivity(Context app) {
+    private static boolean startChatActivity(Context starter) {
+        if (tryStartChatActivity(starter)) return true;
+        Context app = sAppCtx != null ? sAppCtx : Hook.app();
+        if (app != null && app != starter) return tryStartChatActivity(app);
+        return false;
+    }
+
+    private static boolean tryStartChatActivity(Context starter) {
+        if (starter == null) return false;
         try {
             Intent it = new Intent();
             it.setClassName(AMOO_PKG, CLS_CHAT_ACTIVITY);
@@ -445,7 +540,7 @@ final class BotNativeSession {
             it.putExtra(EXTRA_AGENT_ID, BotSidebar.SENTINEL_ID);
             it.putExtra(EXTRA_DEVICE_ID, "");
             it.putExtra(EXTRA_AGENT_DISPLAY_NAME, BotSidebar.SENTINEL_NAME);
-            app.startActivity(it);
+            starter.startActivity(it);
             return true;
         } catch (Throwable t) {
             Hook.log(TAG + ".startChatActivity", t);

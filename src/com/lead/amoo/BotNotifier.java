@@ -22,9 +22,10 @@ import java.util.Map;
  *  - Per-chat notification with group "amoo_bot" + InboxStyle (last messages of the chat)
  *  - VISIBILITY_PRIVATE; preview text is controlled by Store.K_BOT_NOTIFY_PREVIEW
  *  - Dedupe by msg_id via BotStore.claimNotify (bounded LRU persisted in bot_store.json)
- *  - Tap opens BotChatActivity for that chat (unexposed fallback viewer; the module process cannot
- *    start Amoo's non-exported ChatActivity, while in-app sidebar/input entries open the native
- *    virtual Bot session embedded in Amoo's own chat UI)
+ *  - Tap opens the native virtual Bot session: the module process starts Amoo's fixed exported
+ *    TestSpaceDeepLinkActivity trampoline with a one-shot token (BotLauncher/BotLaunch); the Amoo
+ *    hook consumes the token via ConfigProvider and calls BotNativeSession.open(). Remote message
+ *    text never enters the Intent.
  *  - Android 13+ requires runtime POST_NOTIFICATIONS
  */
 final class BotNotifier {
@@ -131,14 +132,10 @@ final class BotNotifier {
         return lines.toArray(new String[lines.size()]);
     }
 
-    private static PendingIntent contentIntent(Context ctx, String chatId, String bot) {
-        Intent it = new Intent(ctx, BotChatActivity.class);
-        it.putExtra("chat_id", chatId == null ? "" : chatId);
-        it.putExtra("bot", bot == null ? "" : bot);
-        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    private static PendingIntent contentIntent(Context ctx, Intent openIntent, int requestCode) {
         int flags = PendingIntent.FLAG_UPDATE_CURRENT;
         if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
-        return PendingIntent.getActivity(ctx, BotStore.notificationId(chatId), it, flags);
+        return PendingIntent.getActivity(ctx, requestCode, openIntent, flags);
     }
 
     private static void postChat(Context ctx, JSONObject store, String chatId, JSONObject latest, boolean preview) {
@@ -149,6 +146,10 @@ final class BotNotifier {
             String title = BotStore.notificationTitle(bot, BotStore.chatTitle(chat, bot, chatId), preview);
             String text = BotStore.notificationText(latest, preview, unread);
             String[] lines = inboxLines(store, chatId, latest, preview);
+            // Issue one single-use token for this notification tap (stored in the poll's in-memory store).
+            Intent openIntent = BotLauncher.intentWithTokenInStore(store, chatId,
+                    System.currentTimeMillis(), BotLaunch.TTL_NOTIFY_MS);
+            PendingIntent pi = contentIntent(ctx, openIntent, BotStore.notificationId(chatId));
 
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
                     ? new Notification.Builder(ctx, CHANNEL_ID)
@@ -163,7 +164,7 @@ final class BotNotifier {
                     .setCategory(Notification.CATEGORY_MESSAGE)
                     .setWhen(latest.optLong("ts", 0L) > 0L ? latest.optLong("ts", 0L) * 1000L : System.currentTimeMillis())
                     .setShowWhen(true)
-                    .setContentIntent(contentIntent(ctx, chatId, bot));
+                    .setContentIntent(pi);
             Notification.InboxStyle style = new Notification.InboxStyle();
             for (int i = 0; i < lines.length; i++) style.addLine(lines[i]);
             if (lines.length > 1) style.setSummaryText(unread + " 条未读");
@@ -176,7 +177,7 @@ final class BotNotifier {
                         .setContentTitle("Amoo Bot")
                         .setContentText("收到新消息")
                         .setVisibility(Notification.VISIBILITY_PUBLIC)
-                        .setContentIntent(contentIntent(ctx, chatId, bot));
+                        .setContentIntent(pi);
                 b.setPublicVersion(pub.build());
             } catch (Throwable ignore) { }
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
@@ -210,10 +211,17 @@ final class BotNotifier {
             int total = BotStore.totalUnread(store);
             Notification.Builder b = Build.VERSION.SDK_INT >= 26
                     ? new Notification.Builder(ctx, CHANNEL_ID) : new Notification.Builder(ctx);
-            Intent it = new Intent(ctx, BotChatActivity.class);
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            String summaryChat = "";
+            for (int i = 0; i < chats.length(); i++) {
+                JSONObject c = chats.optJSONObject(i);
+                if (c != null && c.optInt("unread", 0) > 0) {
+                    summaryChat = c.optString("id", "");
+                    break;
+                }
+            }
+            Intent it = BotLauncher.intentWithTokenInStore(store, summaryChat,
+                    System.currentTimeMillis(), BotLaunch.TTL_NOTIFY_MS);
+            PendingIntent summaryPi = contentIntent(ctx, it, SUMMARY_ID);
             b.setSmallIcon(android.R.drawable.ic_dialog_email)
                     .setContentTitle(total > 1 ? ("Amoo Bot · " + total + " 条未读") : "Amoo Bot · 新消息")
                     .setContentText(preview ? sb.toString().split("\n")[0] : "收到新消息")
@@ -223,7 +231,7 @@ final class BotNotifier {
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setGroup(GROUP_KEY)
                     .setGroupSummary(true)
-                    .setContentIntent(PendingIntent.getActivity(ctx, SUMMARY_ID, it, flags));
+                    .setContentIntent(summaryPi);
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(SUMMARY_ID, b.build());
         } catch (Throwable ignore) { }
@@ -288,14 +296,15 @@ final class BotNotifier {
             arr.put(m);
             msgs.put("bot:test-bot:test-chat", arr);
             store.put("messages", msgs);
-            intoNotifierTest(ctx, store, fake, preview);
+            Intent testIntent = BotLauncher.issuePersistedIntent(ctx, "", BotLaunch.TTL_NOTIFY_MS);
+            intoNotifierTest(ctx, store, fake, preview, testIntent);
             return preview ? "已发送测试通知（显示预览）" : "已发送测试通知（仅显示「收到新消息」）";
         } catch (Throwable t) {
             return "发送测试通知失败：" + t;
         }
     }
 
-    private static void intoNotifierTest(Context ctx, JSONObject store, JSONObject fake, boolean preview) {
+    private static void intoNotifierTest(Context ctx, JSONObject store, JSONObject fake, boolean preview, Intent openIntent) {
         NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         try {
             String lines[] = inboxLines(store, "test-chat", fake, preview);
@@ -306,8 +315,10 @@ final class BotNotifier {
                     .setContentText(BotStore.notificationText(fake, preview, 1))
                     .setAutoCancel(true)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setGroup(GROUP_KEY)
-                    .setContentIntent(contentIntent(ctx, "test-chat", "test-bot"));
+                    .setGroup(GROUP_KEY);
+            if (openIntent != null) {
+                b.setContentIntent(contentIntent(ctx, openIntent, BotStore.notificationId("test-chat")));
+            }
             Notification.InboxStyle st = new Notification.InboxStyle();
             for (int i = 0; i < lines.length; i++) st.addLine(lines[i]);
             b.setStyle(st);

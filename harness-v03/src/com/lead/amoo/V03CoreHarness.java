@@ -1092,7 +1092,7 @@ public final class V03CoreHarness {
                 && withBot.size() == 3 && "Amoo".equals(withBot.get(0)) && "Bot 会话".equals(withBot.get(1)) && "HotAgent".equals(withBot.get(2))
                 && onlyBot.size() == 1 && "Bot 会话".equals(onlyBot.get(0))
                 && oneAgent.size() == 2 && "Amoo".equals(oneAgent.get(0)) && "Bot 会话".equals(oneAgent.get(1))
-                && "amoo_bot".equals(BotSidebar.SENTINEL_ID) && "com.lead.amoo.BotChatActivity".equals(BotSidebar.CHAT_ACTIVITY), "");
+                && "amoo_bot".equals(BotSidebar.SENTINEL_ID), "");
 
         // ---- Requirement (2): failed polls must back off exponentially (no ConnectException hot loop) ----
         check("bot_poll_backoff",
@@ -1287,6 +1287,106 @@ public final class V03CoreHarness {
                 && android.content.Context.started.size() == startedBefore,
                 "openCount=" + BotNativeSession.openCount + " last=" + BotNativeSession.lastOpenChatId
                         + " started=" + android.content.Context.started.size());
+
+        // ---- Cross-process native launch: one-shot token model (notification tap / Settings button) ----
+        String tokA = BotLaunch.newToken();
+        String tokB = BotLaunch.newToken();
+        check("bot_launch_token_format",
+                BotLaunch.isValidToken(tokA) && BotLaunch.isValidToken(tokB) && !tokA.equals(tokB)
+                && !BotLaunch.isValidToken(null) && !BotLaunch.isValidToken("")
+                && !BotLaunch.isValidToken("../../etc/passwd")
+                && !BotLaunch.isValidToken("0123456789abcdef0123456789ABCDEF")
+                && !BotLaunch.isValidToken("0123456789abcdef0123456789abcde")
+                && "c1".equals(BotLaunch.sanitizeChatId("  c1  "))
+                && "c1c2".equals(BotLaunch.sanitizeChatId("c1\nc2"))
+                && BotLaunch.sanitizeChatId(repeat("x", 200)).length() == BotLaunch.MAX_CHAT_ID_CHARS,
+                tokA + " / " + tokB);
+
+        JSONObject launchStore = BotStore.emptyStore();
+        long nowL = 1700010000000L;
+        BotLaunch.issue(launchStore, tokA, "c1", nowL, BotLaunch.TTL_NOTIFY_MS);
+        BotLaunch.issue(launchStore, tokB, "c2", nowL, 5000L);
+        JSONObject cA = BotLaunch.consume(launchStore, tokA, nowL + 1000L);
+        JSONObject cA2 = BotLaunch.consume(launchStore, tokA, nowL + 2000L);
+        JSONObject cB = BotLaunch.consume(launchStore, tokB, nowL + 6000L);
+        JSONObject cBad = BotLaunch.consume(launchStore, "not-a-token", nowL);
+        check("bot_launch_token_oneshot_expiry",
+                cA.optBoolean("ok", false) && "c1".equals(cA.optString("chat_id", ""))
+                && !cA2.optBoolean("ok", true) && "expired".equals(cB.optString("reason", ""))
+                && !cB.optBoolean("ok", true) && !cBad.optBoolean("ok", true)
+                && launchStore.optJSONArray(BotLaunch.KEY_TOKENS) == null,
+                "cA=" + cA + " cA2=" + cA2 + " cB=" + cB);
+
+        // expiry prune + bounded token count
+        JSONObject pruneStore = BotStore.emptyStore();
+        BotLaunch.issue(pruneStore, BotLaunch.newToken(), "old", nowL, 1000L);
+        BotLaunch.issue(pruneStore, tokA, "fresh", nowL, BotLaunch.TTL_NOTIFY_MS);
+        int pruned = BotLaunch.prune(pruneStore, nowL + 2000L);
+        JSONArray tokArr = pruneStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        JSONObject capStore = BotStore.emptyStore();
+        for (int i = 0; i < BotLaunch.MAX_TOKENS + 5; i++) {
+            BotLaunch.issue(capStore, BotLaunch.newToken(), "c" + i, nowL, BotLaunch.TTL_NOTIFY_MS);
+        }
+        JSONArray capArr = capStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        check("bot_launch_token_prune_cap",
+                pruned == 1 && tokArr != null && tokArr.length() == 1
+                && "fresh".equals(tokArr.optJSONObject(0).optString("chat_id", ""))
+                && capArr != null && capArr.length() == BotLaunch.MAX_TOKENS,
+                "pruned=" + pruned + " tokLen=" + (tokArr == null ? -1 : tokArr.length()) + " capLen=" + (capArr == null ? -1 : capArr.length()));
+
+        // fixed trampoline Intent: component/action/extras never come from remote message content
+        android.content.Intent fixedIt = BotLauncher.buildOpenIntent(tokA);
+        String evilChat = "/shell rm -rf /sdcard\nandroid.intent.action.VIEW";
+        JSONObject notifStore = BotStore.emptyStore();
+        android.content.Intent notifIt = BotLauncher.intentWithTokenInStore(notifStore, evilChat, nowL, BotLaunch.TTL_NOTIFY_MS);
+        String notifTok = notifIt.extras.get(BotLaunch.EXTRA_TOKEN);
+        JSONObject notifRec = null;
+        JSONArray notifToks = notifStore.optJSONArray(BotLaunch.KEY_TOKENS);
+        if (notifToks != null && notifToks.length() > 0) notifRec = notifToks.optJSONObject(0);
+        JSONObject notifConsume = BotLaunch.consume(notifStore, notifTok, nowL + 1L);
+        check("bot_launcher_trampoline_intent",
+                BotLaunch.AMOO_PKG.equals(fixedIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(fixedIt.className)
+                && BotLaunch.ACTION.equals(fixedIt.action)
+                && (fixedIt.flags & android.content.Intent.FLAG_ACTIVITY_NEW_TASK) != 0
+                && fixedIt.extras.size() == 1 && tokA.equals(fixedIt.extras.get(BotLaunch.EXTRA_TOKEN))
+                && BotLaunch.AMOO_PKG.equals(notifIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(notifIt.className)
+                && BotLaunch.ACTION.equals(notifIt.action)
+                && notifIt.extras.size() == 1
+                && BotLaunch.isValidToken(notifTok)
+                && notifRec != null && notifRec.optString("chat_id", "").indexOf('\n') < 0
+                && notifRec.optString("chat_id", "").length() <= BotLaunch.MAX_CHAT_ID_CHARS
+                && notifConsume.optBoolean("ok", false)
+                && notifConsume.optString("chat_id", "").indexOf('\n') < 0,
+                "fixed=" + fixedIt.pkg + "/" + fixedIt.className + "/" + fixedIt.action + " extras=" + fixedIt.extras);
+
+        // Settings button path: persisted token (cross-process store) -> fixed trampoline Intent -> one-shot consume
+        Context launchCtx = new Context();
+        int startedBeforeL = Context.started.size();
+        boolean opened = BotLauncher.openNative(launchCtx, "c2");
+        android.content.Intent settingsIt = Context.started.size() > startedBeforeL
+                ? Context.started.get(Context.started.size() - 1) : null;
+        String settingsTok = settingsIt == null ? "" : settingsIt.extras.get(BotLaunch.EXTRA_TOKEN);
+        JSONObject persistedBefore = BotConnector.loadStore(launchCtx);
+        JSONArray persistedToks = persistedBefore.optJSONArray(BotLaunch.KEY_TOKENS);
+        JSONObject settingsConsume = BotConnector.consumeLaunchToken(launchCtx, settingsTok);
+        JSONObject settingsReplay = BotConnector.consumeLaunchToken(launchCtx, settingsTok);
+        JSONObject settingsBad = BotConnector.consumeLaunchToken(launchCtx, "00000000000000000000000000000000");
+        JSONObject persistedAfter = BotConnector.loadStore(launchCtx);
+        check("bot_launcher_settings_path",
+                opened && Context.started.size() == startedBeforeL + 1 && settingsIt != null
+                && BotLaunch.AMOO_PKG.equals(settingsIt.pkg)
+                && BotLaunch.TRAMPOLINE_CLS.equals(settingsIt.className)
+                && BotLaunch.ACTION.equals(settingsIt.action)
+                && settingsIt.extras.size() == 1 && BotLaunch.isValidToken(settingsTok)
+                && persistedToks != null && persistedToks.length() == 1
+                && settingsTok.equals(persistedToks.optJSONObject(0).optString("token", ""))
+                && settingsConsume.optBoolean("ok", false) && "c2".equals(settingsConsume.optString("chat_id", ""))
+                && !settingsReplay.optBoolean("ok", true)
+                && !settingsBad.optBoolean("ok", true)
+                && persistedAfter.optJSONArray(BotLaunch.KEY_TOKENS) == null,
+                "opened=" + opened + " consume=" + settingsConsume + " replay=" + settingsReplay);
 
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);

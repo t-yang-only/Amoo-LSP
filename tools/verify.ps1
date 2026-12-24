@@ -38,6 +38,7 @@ Add-Case 'harness-mcp-shape'     (Join-Path $root 'harness-chat\run-mcp-shape.ps
 Add-Case 'harness-mcp-ability'   (Join-Path $root 'harness-chat\run-mcp-ability.ps1')   @() @('MCP_ABILITY =') 60
 Add-Case 'harness-mcp-demo'      (Join-Path $root 'harness-chat\run-mcp-demo.ps1')      @() @('MCP_DEMO =') 60
 Add-Case 'harness-v03-core'      (Join-Path $root 'harness-v03\run-v03-core.ps1')       @() @('V03_CORE =') 60
+Add-Case 'harness-bot-bridge'    (Join-Path $root 'harness-v03\run-bot-bridge.ps1')     @() @('BOT_BRIDGE_LOOP =') 60
 
 $pass = 0
 $fail = 0

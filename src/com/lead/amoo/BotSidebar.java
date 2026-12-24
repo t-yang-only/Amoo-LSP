@@ -24,7 +24,8 @@ import de.robv.android.xposed.XposedBridge;
  *   - SessionCenterView#g0(Qa) / ChatHistoryView#X(ChatHistoryView, Qa) / AgentSpaceController#k2 /
  *     SessionCenterListController#S0: open the native virtual Bot session via BotNativeSession.open
  *     (embedded in Amoo's own ChatActivity/ChatFragment/AgentChatLayout; no standalone Activity jump
- *     and no global model switch). BotChatActivity remains only as an unexposed last-resort fallback.
+ *     and no global model switch). The legacy BotChatActivity is unexported and unreachable from
+ *     any visible entry.
  *   - view.c#b(Qa) (long-press agent menu), controller.g#a(Qa) (installed-agent binding),
  *     SidebarAgentActionsController#u(...) and ChatHistoryView#i1/M0/P0: no-op for the sentinel
  * so the bot row behaves like a first-class agent entry without touching any real agent.
@@ -35,8 +36,6 @@ import de.robv.android.xposed.XposedBridge;
 final class BotSidebar {
     static final String SENTINEL_ID = "amoo_bot";
     static final String SENTINEL_NAME = "Bot 会话";
-    static final String MODULE_PKG = "com.lead.amoo";
-    static final String CHAT_ACTIVITY = "com.lead.amoo.BotChatActivity";
 
     private static volatile boolean installed;
     private static volatile long sSummaryAt;
@@ -294,7 +293,8 @@ final class BotSidebar {
     /**
      * AgentSpaceController (slide-panel sidebar) handles agent clicks via k2(controller, Qa) and
      * its synthetic lambda a(controller, Qa). Also intercept SessionCenterListController#S0(Qa)
-     * (the list-row click entry before onAgentClick) so the sentinel always opens BotChatActivity.
+     * (the list-row click entry before onAgentClick) so the sentinel always opens the native virtual
+     * Bot session via BotNativeSession.open.
      */
     private static void hookAgentSpaceClick(ClassLoader cl) {
         try {

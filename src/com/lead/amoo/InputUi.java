@@ -498,7 +498,7 @@ final class InputUi {
 
     // ---------------------------------------------------------------- bottom sheet
 
-    /** Opens the native virtual Bot session inside Amoo (falls back to the unexposed BotChatActivity only if needed). */
+    /** Opens the native virtual Bot session inside Amoo (never the legacy standalone BotChatActivity). */
     private static void openBotChat(Context c, String chatId) {
         try {
             BotNativeSession.open(c, chatId == null ? "" : chatId);

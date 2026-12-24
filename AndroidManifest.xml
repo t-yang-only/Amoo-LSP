@@ -36,8 +36,11 @@
             android:exported="true"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
+        <!-- Legacy standalone Bot viewer: unexported and not referenced by any visible entry
+             (sidebar / input panel / notification tap / Settings button all open the native
+             virtual Bot session inside Amoo). Kept only as dead-code fallback for minimal diff. -->
         <activity android:name="com.lead.amoo.BotChatActivity"
-            android:exported="true"
+            android:exported="false"
             android:excludeFromRecents="false"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
