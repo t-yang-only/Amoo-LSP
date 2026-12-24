@@ -81,6 +81,10 @@ if ($settingsCode -notmatch 'BotLauncher\.openNative\s*\(') { [void]$boundaryHit
 $nativeCode = Get-CodeText "BotNativeSession.java"
 if ($nativeCode -notmatch 'TestSpaceDeepLinkActivity') { [void]$boundaryHits.Add("BotNativeSession:missing-trampoline") }
 if ($nativeCode -notmatch 'BotLaunch\.PROVIDER_METHOD') { [void]$boundaryHits.Add("BotNativeSession:missing-token-consume") }
+if ($nativeCode -notmatch 'blockHistoryPaging\s*\(\s*layout\s*\)') { [void]$boundaryHits.Add("BotNativeSession:missing-history-paging-block") }
+if ($nativeCode -notmatch 'unmarkVirtual\s*\(\s*getChatLayout\s*\(\s*p\.thisObject\s*\)\s*\)') { [void]$boundaryHits.Add("BotNativeSession:R1-must-unmark-own-layout") }
+if ($nativeCode -notmatch 'unmarkVirtual\s*\(\s*fragmentLayout\s*\(\s*p\.thisObject\s*\)\s*\)') { [void]$boundaryHits.Add("BotNativeSession:d1-must-unmark-own-layout") }
+if ($nativeCode -match 'unmarkAll\s*\(') { [void]$boundaryHits.Add("BotNativeSession:unmarkAll-forbidden") }
 $launcherCode = Get-CodeText "BotLauncher.java"
 if ($launcherCode -notmatch 'BotLaunch\.TRAMPOLINE_CLS' -or $launcherCode -notmatch 'BotLaunch\.ACTION') { [void]$boundaryHits.Add("BotLauncher:not-fixed-target") }
 if ($launcherCode -notmatch 'putExtra\s*\(\s*BotLaunch\.EXTRA_TOKEN') { [void]$boundaryHits.Add("BotLauncher:missing-token-extra") }

@@ -274,7 +274,12 @@ final class BotNativeSession {
                     try {
                         String sid = (p.args != null && p.args.length > 0 && p.args[0] instanceof String)
                                 ? (String) p.args[0] : "";
-                        if (!BotNativeModel.isVirtualSessionId(sid)) unmarkAll();
+                        if (BotNativeModel.isVirtualSessionId(sid)) return;
+                        // Only clear the fragment's own layout. A stale real-session d1 from the previous
+                        // conversation must not unmark the active virtual layout (that let real messages
+                        // bleed into the Bot session).
+                        if (BotSidebar.isSentinelId(fragmentAgentId(p.thisObject))) return;
+                        unmarkVirtual(fragmentLayout(p.thisObject));
                     } catch (Throwable t) { Hook.log(TAG + ".d1", t); }
                 }
             });
@@ -287,7 +292,12 @@ final class BotNativeSession {
         if (r1 == null) return;
         XposedBridge.hookMethod(r1, new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam p) {
-                try { unmarkAll(); } catch (Throwable t) { Hook.log(TAG + ".R1", t); }
+                try {
+                    // R1 calls n6(...) synchronously right after; n6's after-hook re-marks the layout
+                    // when the target agent is the sentinel. Only clear this ChatView's own layout here,
+                    // never all virtual layouts (another ChatView/page may be the active Bot session).
+                    unmarkVirtual(getChatLayout(p.thisObject));
+                } catch (Throwable t) { Hook.log(TAG + ".R1", t); }
             }
         });
     }
@@ -687,6 +697,7 @@ final class BotNativeSession {
                 resetLayoutForVirtual(layout);
                 if (sessionTitle != null) invokeU(layout, sessionTitle, msgs);
                 else invokeSetMessages(layout, msgs);
+                blockHistoryPaging(layout);
             } finally {
                 RENDERING.remove();
             }
@@ -974,13 +985,6 @@ final class BotNativeSession {
         }
     }
 
-    private static void unmarkAll() {
-        synchronized (LOCK) {
-            VIRTUAL_LAYOUTS.clear();
-            RENDERED_SIG.clear();
-        }
-    }
-
     private static boolean isVirtualLayout(Object layout) {
         if (layout == null) return false;
         synchronized (LOCK) { return VIRTUAL_LAYOUTS.containsKey(layout); }
@@ -1028,5 +1032,71 @@ final class BotNativeSession {
         } catch (Throwable ignore) {
             return null;
         }
+    }
+
+    /** ChatFragment.host (UnifiedChatHostView) — resolved reflectively; null when absent. */
+    private static Object fragmentHost(Object fragment) {
+        return readField(fragment, "host");
+    }
+
+    private static Object fragmentLayout(Object fragment) {
+        return getChatLayout(fragmentHost(fragment));
+    }
+
+    private static String fragmentAgentId(Object fragment) {
+        Object v = readField(fragment, "currentAgentId");
+        return v instanceof String ? (String) v : null;
+    }
+
+    /**
+     * setMessages() calls H6() which posts a history paging load against the layout's real
+     * SessionHandler; the callback (e8) later appends the previous real conversation's messages
+     * via adapter.E, bleeding into the virtual Bot view. Mark the virtual layout as the last page
+     * and bump the paging generation so pending/future history loads are skipped.
+     */
+    private static void blockHistoryPaging(Object layout) {
+        if (layout == null) return;
+        try { writeField(layout, "isLastPage", Boolean.TRUE); } catch (Throwable ignore) { }
+        try { writeField(layout, "isLoadingMore", Boolean.FALSE); } catch (Throwable ignore) { }
+        try {
+            Object gen = readField(layout, "historyPagingGeneration");
+            if (gen instanceof Long) writeField(layout, "historyPagingGeneration", Long.valueOf(((Long) gen).longValue() + 1L));
+            else if (gen instanceof Integer) writeField(layout, "historyPagingGeneration", Integer.valueOf(((Integer) gen).intValue() + 1));
+        } catch (Throwable ignore) { }
+    }
+
+    private static boolean writeField(Object target, String name, Object value) {
+        if (target == null) return false;
+        Class<?> c = target.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                f.set(target, value);
+                return true;
+            } catch (NoSuchFieldException ignore) {
+                c = c.getSuperclass();
+            } catch (Throwable ignore) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static Object readField(Object target, String name) {
+        if (target == null) return null;
+        Class<?> c = target.getClass();
+        while (c != null) {
+            try {
+                java.lang.reflect.Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(target);
+            } catch (NoSuchFieldException ignore) {
+                c = c.getSuperclass();
+            } catch (Throwable ignore) {
+                return null;
+            }
+        }
+        return null;
     }
 }
