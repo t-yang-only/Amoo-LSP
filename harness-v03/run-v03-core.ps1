@@ -89,6 +89,10 @@ if ($launcherCode -match 'setData\s*\(') { [void]$boundaryHits.Add("BotLauncher:
 $manifestText = Get-Content -LiteralPath (Join-Path $mod "AndroidManifest.xml") -Encoding UTF8 -Raw
 if ($manifestText -notmatch '(?s)android:name="com\.lead\.amoo\.BotChatActivity"[^>]*android:exported="false"') { [void]$boundaryHits.Add("manifest:BotChatActivity-not-unexported") }
 if (-not (Test-Path (Join-Path $mod "src\com\lead\amoo\BotChatActivity.java"))) { [void]$boundaryHits.Add("BotChatActivity.java:MISSING") }
+$inputCode = Get-CodeText "InputUi.java"
+if ($inputCode -notmatch '(?s)d\.dismiss\(\).{0,240}openBotChat\s*\(\s*fctx\s*,\s*cid\s*\)') { [void]$boundaryHits.Add("InputUi:bot-entry-not-dismissing-sheet") }
+$cfgCode = Get-CodeText "ConfigProvider.java"
+if ($cfgCode -notmatch 'totalUnread\s*\(\s*st\s*\)\s*==\s*0' -or $cfgCode -notmatch 'cancelAll\s*\(\s*app\s*,\s*st\s*\)') { [void]$boundaryHits.Add("ConfigProvider:mark-read-summary-not-canceled") }
 
 if ($boundaryHits.Count -gt 0) {
     Write-Output "BOT_BOUNDARY = FAIL"

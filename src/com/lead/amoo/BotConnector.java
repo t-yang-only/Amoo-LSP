@@ -420,28 +420,62 @@ final class BotConnector {
             String token = Store.str(cfg, Store.K_BOT_TOKEN, "").trim();
             if (base.isEmpty()) return "{\"ok\":false,\"error\":\"未配置 Bot 桥接地址\"}";
             long now = System.currentTimeMillis();
+            long nowSec = now / 1000L;
             String idem = (idemKey == null || idemKey.isEmpty()) ? BotStore.makeIdemKey(chatId, msg, now) : idemKey;
             JSONObject body = BotStore.buildSendBody(chatId, bot, msg, replyTo, idem);
-            String res = httpPost(buildSendUrl(base), token, body, 20000);
-            if (res == null) return "{\"ok\":false,\"error\":\"empty response\"}";
+            // Record the pending outbox entry BEFORE POST: the bridge may emit the echo event and the
+            // long-poll thread may ingest it while this HTTP call is still in flight. Recording after
+            // the response lost the match, leaving the raw "Amoo\n\n..." echo as an unread message.
+            synchronized (STORE_LOCK) {
+                JSONObject store = BotStore.load(storeFile(ctx));
+                BotStore.recordPendingOutbox(store, chatId, msg, nowSec);
+                BotStore.save(storeFile(ctx), store);
+            }
+            String res;
+            try {
+                res = httpPost(buildSendUrl(base), token, body, 20000);
+            } catch (Throwable t) {
+                cancelPendingOutbox(ctx, chatId, msg, nowSec);
+                throw t;
+            }
+            if (res == null) {
+                cancelPendingOutbox(ctx, chatId, msg, nowSec);
+                return "{\"ok\":false,\"error\":\"empty response\"}";
+            }
             JSONObject rj = null;
             try { rj = new JSONObject(res); } catch (Throwable ignore) { }
             if (rj != null && rj.optBoolean("ok", false)) {
                 String mid = rj.optString("msg_id", "");
-                if (mid == null || mid.isEmpty()) mid = "local-" + now;
+                if (mid == null) mid = "";
                 synchronized (STORE_LOCK) {
                     JSONObject store = BotStore.load(storeFile(ctx));
-                    BotStore.recordPendingOutbox(store, chatId, msg, now / 1000L);
-                    BotStore.appendLocalMessage(store, bot, chatId, "user", msg, mid, "message", "");
+                    // If the bridge's echo already arrived during POST it is stored under mid; don't add
+                    // a duplicate. Otherwise show an optimistic "local-" echo that the later echo event
+                    // will patch in place (and consume the pending outbox entry).
+                    if (!BotStore.hasMessage(store, bot, chatId, mid)) {
+                        BotStore.appendLocalMessage(store, bot, chatId, "user", msg, "local-" + now, "message", "");
+                    }
                     BotStore.save(storeFile(ctx), store);
                 }
                 notifyStoreChanged(ctx);
                 notifyListeners();
+            } else {
+                cancelPendingOutbox(ctx, chatId, msg, nowSec);
             }
             return res;
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":\"" + jsonEsc(String.valueOf(t)) + "\"}";
         }
+    }
+
+    private static void cancelPendingOutbox(Context ctx, String chatId, String msg, long tsSec) {
+        try {
+            synchronized (STORE_LOCK) {
+                JSONObject store = BotStore.load(storeFile(ctx));
+                BotStore.cancelPendingOutbox(store, chatId, msg, tsSec);
+                BotStore.save(storeFile(ctx), store);
+            }
+        } catch (Throwable ignore) { }
     }
 
     /** Async send used by the legacy unexported viewer; callback receives the raw JSON result on a background thread. */

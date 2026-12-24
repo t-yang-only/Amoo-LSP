@@ -536,6 +536,41 @@ final class BotStore {
         } catch (Throwable ignore) { }
     }
 
+    /** True if the conversation already holds a message with the given id (e.g. bridge echo arrived first). */
+    static boolean hasMessage(JSONObject store, String bot, String chatId, String msgId) {
+        if (store == null || msgId == null || msgId.isEmpty()) return false;
+        try {
+            JSONObject messages = store.optJSONObject("messages");
+            JSONArray arr = messages == null ? null : messages.optJSONArray(conversationId(bot, chatId));
+            if (arr == null) return false;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject m = arr.optJSONObject(i);
+                if (m != null && msgId.equals(m.optString("id", ""))) return true;
+            }
+        } catch (Throwable ignore) { }
+        return false;
+    }
+
+    /** Drops a specific pending outbox entry (send failed before any echo could consume it). */
+    static void cancelPendingOutbox(JSONObject store, String chatId, String text, long tsSec) {
+        if (store == null || chatId == null || text == null) return;
+        JSONArray arr = store.optJSONArray("outbox");
+        if (arr == null) return;
+        String t = text.trim();
+        if (t.length() > 200) t = t.substring(0, 200);
+        try {
+            for (int i = arr.length() - 1; i >= 0; i--) {
+                JSONObject o = arr.optJSONObject(i);
+                if (o == null) continue;
+                if (!chatId.equals(o.optString("chat_id", ""))) continue;
+                if (!t.equals(o.optString("text", "").trim())) continue;
+                if (o.optLong("ts", 0L) != tsSec) continue;
+                arr.remove(i);
+                return;
+            }
+        } catch (Throwable ignore) { }
+    }
+
     /**
      * Strips the bridge inbox "subject\n\n" prefix from an event text. The bridge builds
      * text = subject + "\n\n" + body when a subject exists; outbound echoes carry the default

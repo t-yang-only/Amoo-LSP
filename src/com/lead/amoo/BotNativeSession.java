@@ -225,7 +225,12 @@ final class BotNativeSession {
                     String agentId = p.args[1] instanceof String ? (String) p.args[1] : null;
                     if (BotSidebar.isSentinelId(agentId)) {
                         markVirtual(p.thisObject);
-                        postRefresh(120L);
+                        // Amoo clears the chat layout on reset; drop the cached render signature so the
+                        // next refresh repopulates it instead of treating the emptied layout as current.
+                        if (!isRendering()) {
+                            invalidateRendered(p.thisObject);
+                            postRefresh(120L);
+                        }
                     } else {
                         unmarkVirtual(p.thisObject);
                     }
@@ -252,6 +257,9 @@ final class BotNativeSession {
                         }
                         if (layout == null) return;
                         markVirtual(layout);
+                        // Re-entering the sentinel session (e.g. input-panel entry while already inside
+                        // the Bot chat) reuses the layout after Amoo resets it; force a fresh render.
+                        invalidateRendered(layout);
                         sLastMarkedRead = "";
                         refreshAsync();
                         Hook.event("bot native Z0 ready agent=" + agentId);
@@ -745,6 +753,11 @@ final class BotNativeSession {
 
     private static void invalidateRendered() {
         synchronized (LOCK) { RENDERED_SIG.clear(); }
+    }
+
+    private static void invalidateRendered(Object layout) {
+        if (layout == null) return;
+        synchronized (LOCK) { RENDERED_SIG.remove(layout); }
     }
 
     private static void maybeMarkRead(final String chatId, int unread, String sig) {

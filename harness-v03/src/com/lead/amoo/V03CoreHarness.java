@@ -1032,6 +1032,27 @@ public final class V03CoreHarness {
                 && !BotStore.makeIdemKey("c1", "hi", 1700000000000L).equals(BotStore.makeIdemKey("c1", "hi", 1700000010000L)),
                 "nEcho=" + nEcho + " len=" + afterArr.length() + " unread=" + BotStore.totalUnread(st4));
 
+        // outbox race: bridge echo ingested before the POST response / local echo; outbox must be consumed
+        // once, echo stored self=true with stripped subject, and hasMessage lets sendReply skip a duplicate.
+        JSONObject stRace = BotStore.emptyStore();
+        BotStore.recordPendingOutbox(stRace, "cY", "race text", nowSec);
+        JSONObject raceEcho = new JSONObject("{\"ok\":true,\"cursor\":1,\"events\":[{\"seq\":1,\"type\":\"message\",\"msg_id\":\"m-race\",\"bot\":\"botA\",\"chat_id\":\"cY\",\"role\":\"user\",\"subject\":\"Amoo\",\"text\":\"Amoo\\n\\nrace text\",\"ts\":" + (nowSec + 1) + "}]}");
+        int nRace = BotStore.ingest(stRace, raceEcho);
+        JSONObject raceMsg = BotStore.messages(stRace, "botA", "cY").optJSONObject(0);
+        JSONArray out5 = stRace.optJSONArray("outbox");
+        boolean outEmpty = out5 == null || out5.length() == 0;
+        BotStore.recordPendingOutbox(stRace, "cZ", "cancel me", nowSec);
+        BotStore.cancelPendingOutbox(stRace, "cZ", "cancel me", nowSec);
+        JSONArray out5b = stRace.optJSONArray("outbox");
+        boolean cancelOk = out5b != null && out5b.length() == 0;
+        check("bot_outbox_race_echo_first",
+                nRace == 1 && raceMsg != null && raceMsg.optBoolean("self", false)
+                && "race text".equals(raceMsg.optString("text", ""))
+                && BotStore.hasMessage(stRace, "botA", "cY", "m-race")
+                && !BotStore.hasMessage(stRace, "botA", "cY", "missing")
+                && outEmpty && cancelOk,
+                "nRace=" + nRace + " outEmpty=" + outEmpty + " cancelOk=" + cancelOk);
+
         // first-sync backlog import is shown as read history (no unread storm); later arrivals still bump unread
         JSONObject st5 = BotStore.emptyStore();
         boolean first5 = BotStore.isFirstSync(st5);

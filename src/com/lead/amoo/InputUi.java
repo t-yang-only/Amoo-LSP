@@ -1062,7 +1062,12 @@ final class InputUi {
                     card.addView(botRow, brlp);
                     final Context fctx = ctx;
                     botRow.setOnClickListener(new View.OnClickListener() {
-                        @Override public void onClick(View v) { openBotChat(fctx, cid); }
+                        @Override public void onClick(View v) {
+                            // Dismiss the sheet before opening the native session; otherwise the dialog stays
+                            // on top of the already-opened Bot chat when ChatActivity is reused (SINGLE_TOP).
+                            try { d.dismiss(); } catch (Throwable ignore) { }
+                            openBotChat(fctx, cid);
+                        }
                     });
                 }
             } catch (Throwable ignore) { }

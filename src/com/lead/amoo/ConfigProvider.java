@@ -148,12 +148,18 @@ public class ConfigProvider extends ContentProvider {
                     android.content.Context app = getContext().getApplicationContext();
                     String chatId = arg == null ? "" : arg.trim();
                     if (!chatId.isEmpty()) {
+                        org.json.JSONObject st;
                         synchronized (BotConnector.STORE_LOCK) {
-                            org.json.JSONObject st = BotConnector.loadStore(app);
+                            st = BotConnector.loadStore(app);
                             BotStore.markRead(st, chatId);
                             BotConnector.saveStore(app, st);
                         }
-                        try { BotNotifier.cancelChat(app, chatId); } catch (Throwable ignore) { }
+                        try {
+                            // Reading the last unread chat must also clear the group summary; cancelling only
+                            // the per-chat id left a stale "Amoo Bot · 新消息" summary while the session was open.
+                            if (BotStore.totalUnread(st) == 0) BotNotifier.cancelAll(app, st);
+                            else BotNotifier.cancelChat(app, chatId);
+                        } catch (Throwable ignore) { }
                         try { BotConnector.notifyStoreChanged(app); } catch (Throwable ignore) { }
                     }
                     out.putBoolean("ok", true);
