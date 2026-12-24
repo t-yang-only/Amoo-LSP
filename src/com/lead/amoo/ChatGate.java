@@ -1,5 +1,7 @@
 package com.lead.amoo;
 
+import android.content.Context;
+
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
@@ -42,6 +44,8 @@ public final class ChatGate {
     }
 
     private static volatile boolean installed;
+    /** Last Context seen at K7.a#a(Context, config, list): fallback when Hook.app() is still null. */
+    private static volatile Context sAppCtx;
 
     /** 运行期开关：在 handleLoadPackage 阶段 App 还没创建，Hook.cfg() 读不到真实配置，
      *  所以「装不装 hook」不能依赖它——三处 hook 恒定安装，每次回调时再判 chat_route。 */
@@ -110,8 +114,9 @@ public final class ChatGate {
                     @SuppressWarnings("unchecked")
                     protected void beforeHookedMethod(MethodHookParam p) {
                         try {
-                            if (!on()) return;
                             if (p.args == null || p.args.length < 3) return;
+                            if (p.args[0] instanceof Context) sAppCtx = (Context) p.args[0];
+                            if (!on()) return;
                             Object raw = p.args[2];
                             if (!(raw instanceof List)) return;
                             List<Object> list = new ArrayList<Object>((List<Object>) raw);
@@ -127,7 +132,14 @@ public final class ChatGate {
                 });
     }
 
-    /** ③ 把 Coze base 指到自建端点（空值不覆盖）。 */
+    /**
+     * ③ 把 Coze base 指到自建端点（空值不覆盖）。
+     *
+     * 这是 CozeClient$a#b() 上唯一一个 after hook：RouteThinkGate 曾在此方法上再挂一个
+     * token 化 hook，但 LSPosed 的 after 回调按注册逆序执行，先注册的本 hook 最后运行，
+     * 会把 /r/&lt;token&gt;/ 前缀覆盖掉，导致 VsServer 中继鉴权 403、第三方模型不可用。
+     * 现在由本 hook 统一完成「配置 base + 回环地址 token 化」。
+     */
     private static void hookCozeBase(ClassLoader cl) {
         hook(cl, C_COZE_COMPANION, "b", new Class<?>[0], new XC_MethodHook() {
             @Override
@@ -136,14 +148,55 @@ public final class ChatGate {
                     if (!on()) return;
                     String base = Store.str(Hook.cfg(), Store.K_COZE_BASE, "");
                     if (base.length() == 0) return;
-                    if (!base.endsWith("/")) base = base + "/";
+                    Context ctx = Hook.app();
+                    if (ctx == null) ctx = sAppCtx;
+                    String token = resolveRelayToken(ctx);
+                    String out = withLoopbackToken(base, token);
                     Object old = p.getResult();
-                    p.setResult(base);
-                    Hook.event("coze base " + old + " -> " + base);
+                    p.setResult(out);
+                    Hook.event("coze base " + old + " -> " + redactBase(out)
+                            + (token.isEmpty() ? " (no relay token)" : " (tokenized)"));
                 } catch (Throwable t) {
                     Hook.log("coze base", t);
                 }
             }
         });
+    }
+
+    /**
+     * Normalizes the configured Coze base and, when it points to the loopback relay
+     * (127.0.0.1 / localhost), appends the /r/&lt;token&gt;/ auth prefix expected by VsServer.
+     * Non-loopback bases are only normalized with a trailing slash; an already-tokenized base is
+     * left untouched (idempotent); an empty token leaves the base untokenized.
+     */
+    static String withLoopbackToken(String base, String token) {
+        if (base == null || base.isEmpty()) return base == null ? "" : base;
+        String norm = base.endsWith("/") ? base : (base + "/");
+        if (norm.contains("/r/")) return norm;
+        String low = norm.toLowerCase(java.util.Locale.US);
+        if (!low.startsWith("http://127.0.0.1") && !low.startsWith("http://localhost")) return norm;
+        if (token == null || token.isEmpty()) return norm;
+        return norm + "r/" + token + "/";
+    }
+
+    /** Masks the /r/&lt;token&gt;/ path segment so relay tokens never appear in logs. */
+    static String redactBase(String base) {
+        if (base == null) return "";
+        int i = base.indexOf("/r/");
+        if (i < 0) return base;
+        int j = base.indexOf('/', i + 3);
+        if (j < 0) return base;
+        return base.substring(0, i) + "/r/***/" + base.substring(j + 1);
+    }
+
+    private static String resolveRelayToken(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            VsBridge.Endpoint ep = VsBridge.endpoint(ctx);
+            return ep == null || ep.token == null ? "" : ep.token;
+        } catch (Throwable t) {
+            Hook.log("coze relay token", t);
+            return "";
+        }
     }
 }

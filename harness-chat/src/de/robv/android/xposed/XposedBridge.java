@@ -54,7 +54,7 @@ public final class XposedBridge {
         return m.getDeclaringClass().getName() + "#" + m.getName();
     }
 
-    /** ART 侧的等价分派：before → (置结果则跳过原实现) → after。 */
+    /** ART 侧的等价分派：before（注册顺序）→ (置结果则跳过原实现) → after（逆注册顺序，同 LSPosed）。 */
     public static Object runHooked(Member m, Object thisObject, Object[] args, Supplier<Object> original) throws Throwable {
         XC_MethodHook.MethodHookParam p = new XC_MethodHook.MethodHookParam();
         p.method = m;
@@ -74,13 +74,19 @@ public final class XposedBridge {
             }
         }
         if (hs != null) {
-            for (XC_MethodHook h : hs) {
-                h.afterHookedMethod(p);
+            // LSPosed LegacyApiSupport.handleAfter 按注册逆序遍历（XC_MethodHook 文档：after 逆序）。
+            for (int i = hs.size() - 1; i >= 0; i--) {
+                hs.get(i).afterHookedMethod(p);
             }
         }
         if (p.getThrowable() != null) {
             throw p.getThrowable();
         }
         return p.getResult();
+    }
+
+    public static int hookCount(Member m) {
+        List<XC_MethodHook> l = HOOKS.get(key(m));
+        return l == null ? 0 : l.size();
     }
 }
