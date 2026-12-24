@@ -1127,6 +1127,167 @@ public final class V03CoreHarness {
                 && "x".equals(BotStore.stripSubjectPrefix("", "x")),
                 "n=" + nSubj + " len=" + arrSubj.length() + " text=" + (mSubj == null ? "null" : mSubj.optString("text", "")));
 
+        // ---- Plan A native virtual Bot session: pure model / view / boundary ----
+        JSONObject nvStore = BotStore.emptyStore();
+        BotConnector.ingestResponseText(nvStore, "{\"ok\":true,\"cursor\":5,\"events\":["
+                + "{\"seq\":1,\"type\":\"message\",\"msg_id\":\"v1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"chat_title\":\"Home\",\"role\":\"user\",\"text\":\"hello\",\"ts\":1700001000},"
+                + "{\"seq\":2,\"type\":\"message\",\"msg_id\":\"v2\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"subject\":\"Task\",\"text\":\"Task\\n\\nbody\",\"ts\":1700001001},"
+                + "{\"seq\":3,\"type\":\"message\",\"msg_id\":\"v3\",\"bot\":\"botB\",\"chat_id\":\"c2\",\"chat_title\":\"Other\",\"role\":\"assistant\",\"text\":\"second\",\"ts\":1700000900}]}");
+        JSONObject nv1 = BotStore.viewJson(nvStore, "", false);
+        JSONObject nv2 = BotStore.viewJson(nvStore, "c2", true);
+        JSONObject nv3 = BotStore.viewJson(nvStore, "missing", true);
+        check("bot_native_view_isolation",
+                "c1".equals(nv1.optString("activeChat", ""))
+                && "botA".equals(nv1.optString("activeBot", ""))
+                && "Home".equals(nv1.optString("activeTitle", ""))
+                && nv1.optJSONArray("messages") != null && nv1.optJSONArray("messages").length() == 2
+                && nv1.optJSONArray("chats") != null && nv1.optJSONArray("chats").length() == 2
+                && !nv1.optBoolean("enabled", true)
+                && "c2".equals(nv2.optString("activeChat", ""))
+                && "botB".equals(nv2.optString("activeBot", ""))
+                && nv2.optJSONArray("messages") != null && nv2.optJSONArray("messages").length() == 1
+                && nv2.optBoolean("enabled", false)
+                && "c1".equals(nv3.optString("activeChat", ""))
+                && "c2".equals(BotStore.activeChatId(nvStore, "c2"))
+                && "c1".equals(BotStore.activeChatId(nvStore, "nope"))
+                && BotStore.messagesForChat(nvStore, "c2").length() == 1
+                && "bot:botA:c1".equals(BotNativeModel.sessionId("botA", "c1"))
+                && BotNativeModel.isVirtualSessionId("bot:botA:c1")
+                && !BotNativeModel.isVirtualSessionId("agent:main:abc"), "");
+
+        // view trimming: bounded count + chronological order
+        JSONObject trimStore = BotStore.emptyStore();
+        StringBuilder trimEvents = new StringBuilder("{\"ok\":true,\"cursor\":200,\"events\":[");
+        for (int i = 0; i < 120; i++) {
+            if (i > 0) trimEvents.append(',');
+            trimEvents.append("{\"seq\":").append(i + 1).append(",\"type\":\"message\",\"msg_id\":\"t").append(i)
+                    .append("\",\"bot\":\"botT\",\"chat_id\":\"cT\",\"role\":\"assistant\",\"text\":\"m").append(i)
+                    .append("\",\"ts\":").append(1700002000 + i).append("}");
+        }
+        trimEvents.append("]}");
+        BotConnector.ingestResponseText(trimStore, trimEvents.toString());
+        JSONObject tv = BotStore.viewJson(trimStore, "", true);
+        JSONArray tvMsgs = tv.optJSONArray("messages");
+        check("bot_native_view_trim_chrono",
+                tvMsgs != null && tvMsgs.length() == BotStore.MAX_VIEW_MESSAGES
+                && "t40".equals(tvMsgs.optJSONObject(0).optString("id", ""))
+                && "t119".equals(tvMsgs.optJSONObject(tvMsgs.length() - 1).optString("id", ""))
+                && tvMsgs.optJSONObject(0).optLong("ts", 0L) < tvMsgs.optJSONObject(tvMsgs.length() - 1).optLong("ts", 0L)
+                && "cT".equals(tv.optString("activeChat", "")),
+                "len=" + (tvMsgs == null ? -1 : tvMsgs.length()));
+
+        // view char budget: huge messages are trimmed from the oldest side, newest preserved
+        String big = repeat("x", 6000);
+        JSONObject bigStore = BotStore.emptyStore();
+        StringBuilder bigEvents = new StringBuilder("{\"ok\":true,\"cursor\":300,\"events\":[");
+        for (int i = 0; i < 80; i++) {
+            if (i > 0) bigEvents.append(',');
+            bigEvents.append("{\"seq\":").append(i + 1).append(",\"type\":\"message\",\"msg_id\":\"b").append(i)
+                    .append("\",\"bot\":\"botB\",\"chat_id\":\"cBig\",\"role\":\"assistant\",\"text\":\"").append(big)
+                    .append("\",\"ts\":").append(1700003000 + i).append("}");
+        }
+        bigEvents.append("]}");
+        BotConnector.ingestResponseText(bigStore, bigEvents.toString());
+        JSONObject bv = BotStore.viewJson(bigStore, "", true);
+        JSONArray bvMsgs = bv.optJSONArray("messages");
+        int bvChars = 0;
+        if (bvMsgs != null) for (int i = 0; i < bvMsgs.length(); i++) bvChars += bvMsgs.optJSONObject(i).optString("text", "").length();
+        check("bot_native_view_char_budget",
+                bvMsgs != null && bvMsgs.length() > 0 && bvMsgs.length() < BotStore.MAX_VIEW_MESSAGES
+                && "b79".equals(bvMsgs.optJSONObject(bvMsgs.length() - 1).optString("id", ""))
+                && bvChars <= BotStore.MAX_VIEW_CHARS + 64,
+                "len=" + (bvMsgs == null ? -1 : bvMsgs.length()) + " chars=" + bvChars);
+
+        // rows dedupe + display text normalization
+        JSONArray rawRows = new JSONArray();
+        rawRows.put(new JSONObject("{\"id\":\"r1\",\"role\":\"user\",\"text\":\"hi\",\"ts\":10}"));
+        rawRows.put(new JSONObject("{\"id\":\"r1\",\"role\":\"assistant\",\"text\":\"dup\",\"ts\":11}"));
+        rawRows.put(new JSONObject("{\"id\":\"\",\"role\":\"assistant\",\"subject\":\"Subj\",\"text\":\"\",\"ts\":12}"));
+        rawRows.put(new JSONObject("{\"id\":\"r3\",\"role\":\"assistant\",\"subject\":\"Subj\",\"text\":\"Subj\\n\\nbody\",\"ts\":13}"));
+        JSONArray nrows = BotNativeModel.rows(rawRows);
+        check("bot_native_rows_dedupe",
+                nrows.length() == 3
+                && "r1".equals(nrows.optJSONObject(0).optString("id", ""))
+                && "hi".equals(nrows.optJSONObject(0).optString("text", ""))
+                && "bot-msg-2".equals(nrows.optJSONObject(1).optString("id", ""))
+                && "Subj".equals(nrows.optJSONObject(1).optString("text", ""))
+                && "Subj\n\nbody".equals(nrows.optJSONObject(2).optString("text", ""))
+                && "assistant".equals(nrows.optJSONObject(2).optString("role", "")),
+                "len=" + nrows.length());
+
+        // send routing decisions: only virtual layout + non-empty text -> /bot/send target
+        check("bot_native_send_routing",
+                BotNativeModel.shouldRouteSend(true, "hi")
+                && !BotNativeModel.shouldRouteSend(true, "   ")
+                && !BotNativeModel.shouldRouteSend(true, "")
+                && !BotNativeModel.shouldRouteSend(false, "hi")
+                && "c1".equals(BotNativeModel.sendChatId(nv1, "nope"))
+                && "c1".equals(BotNativeModel.sendChatId(nv1, ""))
+                && "c2".equals(BotNativeModel.sendChatId(nv2, "c2"))
+                && "c2".equals(BotNativeModel.sendChatId(nv2, "nope"))
+                && "botA".equals(BotNativeModel.sendBotFor(nv1, "c1"))
+                && "botB".equals(BotNativeModel.sendBotFor(nv1, "c2"))
+                && "botB".equals(BotNativeModel.sendBotFor(nv2, "c2")),
+                "");
+
+        // pure inbound boundary: directive-looking remote text stays display-only; non-message events dropped
+        JSONObject cmdEv = new JSONObject("{\"seq\":50,\"type\":\"command\",\"msg_id\":\"cmd1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"user\",\"text\":\"/shell rm -rf /sdcard\",\"ts\":1700004000}");
+        JSONObject toolEv = new JSONObject("{\"seq\":51,\"type\":\"tool_call\",\"msg_id\":\"tc1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"text\":\"open app\",\"ts\":1700004001}");
+        JSONObject actEv = new JSONObject("{\"seq\":52,\"type\":\"action\",\"msg_id\":\"ac1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"text\":\"click\",\"ts\":1700004002}");
+        JSONObject msgEv = new JSONObject("{\"seq\":53,\"type\":\"message\",\"msg_id\":\"d1\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"user\",\"text\":\"/shell rm -rf /sdcard && reboot\",\"ts\":1700004003}");
+        JSONObject askEv = new JSONObject("{\"seq\":54,\"type\":\"ask\",\"msg_id\":\"d2\",\"bot\":\"botA\",\"chat_id\":\"c1\",\"role\":\"assistant\",\"subject\":\"Confirm?\",\"text\":\"Confirm?\\n\\nRun vs_open?\",\"ts\":1700004004}");
+        JSONObject inStore = BotStore.emptyStore();
+        int cmdApplied = BotStore.applyEvent(inStore, cmdEv) + BotStore.applyEvent(inStore, toolEv) + BotStore.applyEvent(inStore, actEv);
+        int msgApplied = BotStore.applyEvent(inStore, msgEv) + BotStore.applyEvent(inStore, askEv);
+        JSONArray inMsgs = BotStore.messages(inStore, "botA", "c1");
+        boolean noCmdKeys = true;
+        for (int i = 0; i < inMsgs.length(); i++) {
+            JSONObject m = inMsgs.optJSONObject(i);
+            if (m != null && (m.has("command") || m.has("tool") || m.has("executed") || m.has("action"))) noCmdKeys = false;
+        }
+        check("bot_inbound_display_only",
+                BotInbound.isDisplayOnlyEvent(msgEv) && BotInbound.isDisplayOnlyEvent(askEv)
+                && !BotInbound.isDisplayOnlyEvent(cmdEv) && !BotInbound.isDisplayOnlyEvent(toolEv) && !BotInbound.isDisplayOnlyEvent(actEv)
+                && "display_only".equals(BotInbound.disposition(msgEv)) && "ignore".equals(BotInbound.disposition(cmdEv))
+                && "display_only".equals(BotInbound.textDisposition("/shell rm -rf /sdcard"))
+                && BotInbound.boundary().contains("no-local-commands")
+                && cmdApplied == 0 && msgApplied == 2
+                && inMsgs.length() == 2
+                && "/shell rm -rf /sdcard && reboot".equals(inMsgs.optJSONObject(0).optString("text", ""))
+                && "Confirm?\n\nRun vs_open?".equals(inMsgs.optJSONObject(1).optString("text", ""))
+                && noCmdKeys,
+                "cmdApplied=" + cmdApplied + " msgApplied=" + msgApplied + " len=" + inMsgs.length());
+
+        // outbound send stays a pure bridge POST /bot/send body
+        JSONObject sb = BotStore.buildSendBody("c1", "botA", "hello", "", "k1");
+        java.util.Iterator<String> sbKeys = sb.keys();
+        java.util.List<String> sbKeyList = new java.util.ArrayList<String>();
+        while (sbKeys.hasNext()) sbKeyList.add(sbKeys.next());
+        check("bot_connector_send_pure",
+                BotConnector.buildSendUrl("http://127.0.0.1:19200/").equals("http://127.0.0.1:19200/bot/send")
+                && BotConnector.buildSendUrl("http://127.0.0.1:19200").equals("http://127.0.0.1:19200/bot/send")
+                && "a\\\"b\\\\c\\nd".equals(BotConnector.jsonEsc("a\"b\\c\nd"))
+                && sbKeyList.size() == 4
+                && sbKeyList.contains("chat_id") && sbKeyList.contains("bot") && sbKeyList.contains("text") && sbKeyList.contains("idem_key")
+                && !sb.has("command") && !sb.has("tool") && !sb.has("exec"),
+                sbKeyList.toString());
+
+        // sidebar entry routes to the native virtual session (no standalone Activity jump)
+        int startedBefore = android.content.Context.started.size();
+        try {
+            java.lang.reflect.Field tap = BotSidebar.class.getDeclaredField("sTapChatId");
+            tap.setAccessible(true);
+            tap.set(null, "c9");
+            Method lb = BotSidebar.class.getDeclaredMethod("launchBot", Context.class);
+            lb.setAccessible(true);
+            lb.invoke(null, new Context());
+        } catch (Throwable ignore) { }
+        check("bot_sidebar_native_entry",
+                BotNativeSession.openCount == 1 && "c9".equals(BotNativeSession.lastOpenChatId)
+                && android.content.Context.started.size() == startedBefore,
+                "openCount=" + BotNativeSession.openCount + " last=" + BotNativeSession.lastOpenChatId
+                        + " started=" + android.content.Context.started.size());
+
         System.out.println("RESULT pass=" + pass + " fail=" + fail);
         if (fail > 0) System.exit(1);
     }

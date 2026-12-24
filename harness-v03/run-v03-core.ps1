@@ -24,7 +24,7 @@ $realFiles = @(
     "SuExec.java", "FsTools.java", "AuditStore.java", "AiReviewer.java", "VisionEye.java", "PermissionGate.java",
     "RealScreenPolicy.java", "UserWaitGate.java", "AskUserGate.java", "ExploreTracker.java",
     "VsUi.java", "VsCmd.java", "NetCapture.java", "ShopSearch.java", "ShopCompare.java", "AbilityGate.java", "AbilityBusBridge.java", "OfficialAutoBridge.java", "ChatRelay.java", "BotStore.java", "BotConnector.java",
-    "BotText.java", "BotSidebar.java", "BotDisplayGate.java"
+    "BotText.java", "BotSidebar.java", "BotDisplayGate.java", "BotInbound.java", "BotNativeModel.java"
 )
 foreach ($rf in $realFiles) {
     $srcPath = Join-Path $mod ("src\com\lead\amoo\" + $rf)
@@ -32,6 +32,41 @@ foreach ($rf in $realFiles) {
     $dstPath = Join-Path $srcDir ("com\lead\amoo\" + $rf)
     [System.IO.File]::WriteAllText($dstPath, (Get-Content $srcPath -Encoding UTF8 -Raw), (New-Object System.Text.UTF8Encoding($false)))
 }
+
+# ---- Static boundary guard: Bot integration is ONLY a remote message connection ----
+# Forbids local command/tool/agent/model symbols in the Bot code path (comments are skipped).
+$botFiles = @("BotConnector.java", "BotStore.java", "BotText.java", "BotInbound.java", "BotNativeModel.java", "BotNativeSession.java", "BotSidebar.java", "BotNotifier.java", "BotChatActivity.java")
+$forbidden = @(
+    'CfgClient\.set',
+    'Store\.K_MODEL', 'Store\.K_CHAT_ROUTE', 'Store\.K_AGENT_TYPE', 'Store\.K_COZE_BASE',
+    'VsCmd\b', 'VsScreen\b', 'ChatRelay\b', 'McpClient\b', 'AbilityLab\b', 'AbilityGate\b', 'AbilityBusBridge\b',
+    'PermissionGate\b', 'SuExec\b', 'FsTools\b', 'TaskPushEngine\b', 'OfficialAutoBridge\b', 'AgentDispatcher\b',
+    'RouteThinkGate\b', 'ChatGate\b', 'Runtime\.getRuntime', 'ProcessBuilder'
+)
+$boundaryHits = New-Object System.Collections.ArrayList
+foreach ($bf in $botFiles) {
+    $bp = Join-Path $mod ("src\com\lead\amoo\" + $bf)
+    if (-not (Test-Path $bp)) { [void]$boundaryHits.Add($bf + ":MISSING"); continue }
+    $ln = 0
+    foreach ($line in (Get-Content -LiteralPath $bp -Encoding UTF8)) {
+        $ln++
+        $t = $line.Trim()
+        if ($t.StartsWith('*') -or $t.StartsWith('/*') -or $t.StartsWith('//')) { continue }
+        foreach ($pat in $forbidden) {
+            if ($line -match $pat) { [void]$boundaryHits.Add($bf + ":" + $ln + ":" + $pat) }
+        }
+    }
+}
+$sbPath = Join-Path $mod "src\com\lead\amoo\BotSidebar.java"
+$sbCode = ((Get-Content -LiteralPath $sbPath -Encoding UTF8) | Where-Object { $t = $_.Trim(); -not ($t.StartsWith('*') -or $t.StartsWith('/*') -or $t.StartsWith('//')) }) -join "`n"
+if ($sbCode -match 'startActivity\s*\(') { [void]$boundaryHits.Add("BotSidebar:startActivity") }
+if ($sbCode -notmatch 'BotNativeSession\.open\s*\(') { [void]$boundaryHits.Add("BotSidebar:missing-native-open") }
+if ($boundaryHits.Count -gt 0) {
+    Write-Output "BOT_BOUNDARY = FAIL"
+    $boundaryHits | ForEach-Object { Write-Output ("  " + $_) }
+    exit 1
+}
+Write-Output ("BOT_BOUNDARY = OK files=" + $botFiles.Count + " rules=" + $forbidden.Count)
 
 $classes = Join-Path $work "classes"
 New-Item -ItemType Directory -Path $classes -Force | Out-Null

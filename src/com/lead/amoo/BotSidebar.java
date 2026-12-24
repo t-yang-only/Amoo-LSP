@@ -1,7 +1,6 @@
 package com.lead.amoo;
 
 import android.content.Context;
-import android.content.Intent;
 import android.view.View;
 
 import org.json.JSONObject;
@@ -22,7 +21,10 @@ import de.robv.android.xposed.XposedBridge;
  *   com.stepos.ailauncher.chat.view.fb#o(List&lt;SidebarSession&gt;, List&lt;SidebarAgent&gt;) -&gt; List&lt;Qa&gt;
  * where the first row is always the primary "Amoo" agent (agentId "agent_bus"). We inject a
  * synthetic Qa row right after it and intercept every interaction on that sentinel:
- *   - SessionCenterView#g0(Qa) / ChatHistoryView#X(ChatHistoryView, Qa): open BotChatActivity
+ *   - SessionCenterView#g0(Qa) / ChatHistoryView#X(ChatHistoryView, Qa) / AgentSpaceController#k2 /
+ *     SessionCenterListController#S0: open the native virtual Bot session via BotNativeSession.open
+ *     (embedded in Amoo's own ChatActivity/ChatFragment/AgentChatLayout; no standalone Activity jump
+ *     and no global model switch). BotChatActivity remains only as an unexposed last-resort fallback.
  *   - view.c#b(Qa) (long-press agent menu), controller.g#a(Qa) (installed-agent binding),
  *     SidebarAgentActionsController#u(...) and ChatHistoryView#i1/M0/P0: no-op for the sentinel
  * so the bot row behaves like a first-class agent entry without touching any real agent.
@@ -125,10 +127,9 @@ final class BotSidebar {
                         if (!shouldShowEntry(enabled, unread)) return;
                         Object sentinel = newSentinel(fb.getClassLoader(), entryLabel(unread));
                         if (sentinel == null) return;
-                        if (unread > 0 && lastChat != null && !lastChat.isEmpty()) {
-                            // Remember which chat to open on tap.
-                            sTapChatId = lastChat;
-                        }
+                        // Remember which chat to open on tap: newest unread when present, else "" so the
+                        // native view picks the newest chat from the store.
+                        sTapChatId = (unread > 0 && lastChat != null) ? lastChat : "";
                         // Right after the primary "Amoo" row (index 0), before other agents.
                         List<Object> out = new ArrayList<Object>();
                         if (!src.isEmpty()) out.add(src.get(0));
@@ -183,20 +184,17 @@ final class BotSidebar {
         return isSentinelId(qaAgentId(qa));
     }
 
+    /** Force the next sidebar refresh to re-read the module store summary. */
+    static void invalidateSummary() {
+        sSummaryAt = 0L;
+    }
+
     private static void launchBot(Context ctx) {
         if (ctx == null) ctx = Hook.app();
         if (ctx == null) return;
-        try {
-            Intent it = new Intent();
-            it.setClassName(MODULE_PKG, CHAT_ACTIVITY);
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            String cid = sTapChatId;
-            if (cid != null && !cid.isEmpty()) it.putExtra("chat_id", cid);
-            ctx.startActivity(it);
-            Hook.event("sidebar bot entry -> BotChatActivity");
-        } catch (Throwable t) {
-            Hook.log("BotSidebar.launch", t);
-        }
+        String cid = sTapChatId;
+        BotNativeSession.open(ctx, cid == null ? "" : cid);
+        Hook.event("sidebar bot entry -> native virtual session");
     }
 
     private static Context ctxOf(Object thisObj, Object viewArg) {

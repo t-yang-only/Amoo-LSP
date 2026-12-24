@@ -124,6 +124,60 @@ public class ConfigProvider extends ContentProvider {
                 }
                 return out;
             }
+            // ---- Native virtual Bot session (Plan A) provider methods, executed in the module process ----
+            // Amoo-process hook code cannot read the module's bot_store.json directly, so it queries these.
+            if ("bot_view".equals(method)) {
+                try {
+                    android.content.Context app = getContext().getApplicationContext();
+                    try { BotConnector.startIfEnabled(app); } catch (Throwable ignore) { }
+                    org.json.JSONObject res;
+                    synchronized (BotConnector.STORE_LOCK) {
+                        org.json.JSONObject st = BotConnector.loadStore(app);
+                        boolean enabled = Store.bool(Store.toJson(sp), Store.K_BOT_ENABLED, false);
+                        res = BotStore.viewJson(st, arg, enabled);
+                    }
+                    out.putString("json", res.toString());
+                    out.putBoolean("ok", true);
+                } catch (Throwable t) {
+                    out.putBoolean("ok", false);
+                }
+                return out;
+            }
+            if ("bot_mark_read".equals(method)) {
+                try {
+                    android.content.Context app = getContext().getApplicationContext();
+                    String chatId = arg == null ? "" : arg.trim();
+                    if (!chatId.isEmpty()) {
+                        synchronized (BotConnector.STORE_LOCK) {
+                            org.json.JSONObject st = BotConnector.loadStore(app);
+                            BotStore.markRead(st, chatId);
+                            BotConnector.saveStore(app, st);
+                        }
+                        try { BotNotifier.cancelChat(app, chatId); } catch (Throwable ignore) { }
+                        try { BotConnector.notifyStoreChanged(app); } catch (Throwable ignore) { }
+                    }
+                    out.putBoolean("ok", true);
+                } catch (Throwable t) {
+                    out.putBoolean("ok", false);
+                }
+                return out;
+            }
+            if ("bot_send".equals(method)) {
+                try {
+                    android.content.Context app = getContext().getApplicationContext();
+                    String chatId = arg == null ? "" : arg.trim();
+                    String bot = extras == null ? "" : extras.getString("bot", "");
+                    String text = extras == null ? "" : extras.getString("text", "");
+                    String replyTo = extras == null ? "" : extras.getString("reply_to", "");
+                    String res = BotConnector.sendReply(app, chatId, bot == null ? "" : bot,
+                            text == null ? "" : text, replyTo == null ? "" : replyTo, "");
+                    out.putString("json", res == null ? "{\"ok\":false}" : res);
+                    out.putBoolean("ok", true);
+                } catch (Throwable t) {
+                    out.putBoolean("ok", false);
+                }
+                return out;
+            }
             if ("get".equals(method)) {
                 out.putString("json", Store.toJson(sp).toString());
                 return out;

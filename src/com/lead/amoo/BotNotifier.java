@@ -22,7 +22,9 @@ import java.util.Map;
  *  - Per-chat notification with group "amoo_bot" + InboxStyle (last messages of the chat)
  *  - VISIBILITY_PRIVATE; preview text is controlled by Store.K_BOT_NOTIFY_PREVIEW
  *  - Dedupe by msg_id via BotStore.claimNotify (bounded LRU persisted in bot_store.json)
- *  - Tap opens BotChatActivity for that chat
+ *  - Tap opens BotChatActivity for that chat (unexposed fallback viewer; the module process cannot
+ *    start Amoo's non-exported ChatActivity, while in-app sidebar/input entries open the native
+ *    virtual Bot session embedded in Amoo's own chat UI)
  *  - Android 13+ requires runtime POST_NOTIFICATIONS
  */
 final class BotNotifier {

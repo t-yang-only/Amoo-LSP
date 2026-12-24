@@ -890,7 +890,7 @@ public class BotChatActivity extends Activity {
                 try {
                     res = BotConnector.sendReply(app, chatId, bot, text, replyTo, "");
                 } catch (Throwable t) {
-                    res = "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+                    res = "{\"ok\":false,\"error\":\"" + BotConnector.jsonEsc(String.valueOf(t)) + "\"}";
                 }
                 final String out = res;
                 ui.post(new Runnable() {

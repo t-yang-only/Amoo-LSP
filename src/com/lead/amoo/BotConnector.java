@@ -92,6 +92,34 @@ final class BotConnector {
         }
     }
 
+    /** Local JSON string escaper so the bot connector stays independent of device-control helpers. */
+    static String jsonEsc(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            switch (ch) {
+                case '\\': sb.append("\\\\"); break;
+                case '"': sb.append("\\\""); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (ch < 0x20) sb.append(String.format("\\u%04x", (int) ch));
+                    else sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Tells Amoo-process observers (native virtual Bot session / sidebar) that bot_store.json changed. */
+    static void notifyStoreChanged(Context ctx) {
+        if (ctx == null) return;
+        try {
+            ctx.getContentResolver().notifyChange(android.net.Uri.parse(Store.URI), null);
+        } catch (Throwable ignore) { }
+    }
+
     static String stripTrailingSlash(String base) {
         String b = base == null ? "" : base.trim();
         while (b.endsWith("/")) b = b.substring(0, b.length() - 1);
@@ -290,6 +318,7 @@ final class BotConnector {
                     BotStore.save(storeFile(ctx), store);
                 }
             }
+            if (changed) notifyStoreChanged(ctx);
             if (n > 0) notifyListeners();
             // Transport / auth / malformed-response failure: signal -1 so the poll loop backs off
             // instead of hot-looping on ConnectException (which used to burn ~80% CPU and rewrite
@@ -333,7 +362,7 @@ final class BotConnector {
             }
             return out.toString();
         } catch (Throwable t) {
-            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + jsonEsc(String.valueOf(t)) + "\"}";
         }
     }
 
@@ -372,11 +401,12 @@ final class BotConnector {
                     BotStore.appendLocalMessage(store, bot, chatId, "user", msg, mid, "message", "");
                     BotStore.save(storeFile(ctx), store);
                 }
+                notifyStoreChanged(ctx);
                 notifyListeners();
             }
             return res;
         } catch (Throwable t) {
-            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + jsonEsc(String.valueOf(t)) + "\"}";
         }
     }
 
@@ -418,7 +448,7 @@ final class BotConnector {
             String res = httpPost(stripTrailingSlash(base) + "/bot/ask_reply", token, body, 20000);
             return res == null ? "{\"ok\":false,\"error\":\"empty response\"}" : res;
         } catch (Throwable t) {
-            return "{\"ok\":false,\"error\":\"" + VsScreen.esc(String.valueOf(t)) + "\"}";
+            return "{\"ok\":false,\"error\":\"" + jsonEsc(String.valueOf(t)) + "\"}";
         }
     }
 

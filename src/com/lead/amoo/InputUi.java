@@ -498,14 +498,10 @@ final class InputUi {
 
     // ---------------------------------------------------------------- bottom sheet
 
-    /** Opens BotChatActivity from inside Amoo (must dismiss the panel first; new task from non-Activity ctx). */
+    /** Opens the native virtual Bot session inside Amoo (falls back to the unexposed BotChatActivity only if needed). */
     private static void openBotChat(Context c, String chatId) {
         try {
-            Intent it = new Intent();
-            it.setClassName("com.lead.amoo", "com.lead.amoo.BotChatActivity");
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            if (chatId != null && !chatId.isEmpty()) it.putExtra("chat_id", chatId);
-            c.startActivity(it);
+            BotNativeSession.open(c, chatId == null ? "" : chatId);
         } catch (Throwable t) {
             HookBridge.log("InputUi.openBot", t);
         }
@@ -1036,7 +1032,7 @@ final class InputUi {
                 int botUnread = bs.optInt("unread", 0);
                 boolean botOn = bs.optBoolean("enabled", false) || Store.bool(c, Store.K_BOT_ENABLED, false);
                 if (botOn || botUnread > 0) {
-                    final String cid = bs.optString("lastChat", "");
+                    final String cid = botUnread > 0 ? bs.optString("lastChat", "") : "";
                     LinearLayout botRow = new LinearLayout(ctx);
                     botRow.setOrientation(LinearLayout.HORIZONTAL);
                     botRow.setGravity(Gravity.CENTER_VERTICAL);

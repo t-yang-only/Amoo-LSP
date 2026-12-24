@@ -12,4 +12,5 @@ public class ContentResolver {
     public Uri insert(Uri uri, ContentValues values) { return null; }
     public OutputStream openOutputStream(Uri uri) { return null; }
     public int update(Uri uri, ContentValues values, String where, String[] args) { return 0; }
+    public void notifyChange(Uri uri, Object observer) { }
 }

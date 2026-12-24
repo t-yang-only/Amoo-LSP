@@ -784,7 +784,10 @@ public class SettingsActivity extends Activity {
         });
         btnRow.addView(testBtn, botBtnLp(false));
 
-        TextView openBtn = botBtn("打开 Bot 会话", false);
+        // Module process cannot start Amoo's non-exported ChatActivity, so this button keeps the
+        // standalone BotChatActivity as a read/send fallback viewer. In-app entries (sidebar / input
+        // panel) open the native virtual Bot session inside Amoo instead.
+        TextView openBtn = botBtn("打开 Bot 会话（独立查看器）", false);
         openBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 try { startActivity(new Intent(SettingsActivity.this, BotChatActivity.class)); } catch (Throwable ignore) { }
@@ -823,7 +826,7 @@ public class SettingsActivity extends Activity {
         btnRow2.addView(permBtn, botBtnLp(true));
         card.addView(btnRow2, brlp2);
 
-        addNote(card, "PC 桥默认只监听回环/局域网地址（不建隧道/端口转发）；PC 侧桥脚本需另行部署（接口：/ping、/bot/events、/bot/send、/bot/ask_reply）。");
+        addNote(card, "PC 桥默认只监听回环/局域网地址（不建隧道/端口转发）；PC 侧桥脚本需另行部署（接口：/ping、/bot/events、/bot/send、/bot/ask_reply）。\nBot 只做远程消息连接：入站文本仅展示/通知，不参与本机命令、工具调用或 Agent 调度；侧栏/输入面板入口会在 Amoo 原生会话层内嵌打开虚拟 Bot 会话，不切换全局模型。");
         root.addView(card);
     }
 

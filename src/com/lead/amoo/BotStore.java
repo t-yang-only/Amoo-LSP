@@ -89,8 +89,8 @@ final class BotStore {
     static JSONObject applyEventEx(JSONObject store, JSONObject ev) {
         if (store == null || ev == null) return null;
         try {
-            String type = ev.optString("type", "message");
-            if (!"message".equals(type) && !"ask".equals(type)) return null;
+            // Pure remote-message boundary: only passive message/ask events are stored for display/notify.
+            if (!BotInbound.isDisplayOnlyEvent(ev)) return null;
             String msgId = ev.optString("msg_id", "");
             if (msgId.isEmpty()) {
                 int seq = ev.optInt("seq", 0);
@@ -262,6 +262,128 @@ final class BotStore {
         if (c != null) {
             try { c.put("unread", 0); } catch (Throwable ignore) { }
         }
+    }
+
+    // ---------------- Pure helpers for the native virtual Bot session (Plan A) ----------------
+
+    static final int MAX_VIEW_MESSAGES = 80;
+    static final int MAX_VIEW_CHARS = 160000;
+
+    static JSONObject chatOf(JSONObject store, String chatId) {
+        if (store == null || chatId == null || chatId.isEmpty()) return null;
+        JSONObject chats = store.optJSONObject("chats");
+        return chats == null ? null : chats.optJSONObject(chatId);
+    }
+
+    /** Picks the chat shown in the native virtual session: preferred if known, else newest unread, else newest. */
+    static String activeChatId(JSONObject store, String preferred) {
+        if (store == null) return "";
+        JSONObject chats = store.optJSONObject("chats");
+        if (chats == null) return "";
+        String pref = preferred == null ? "" : preferred.trim();
+        if (!pref.isEmpty() && chats.optJSONObject(pref) != null) return pref;
+        JSONArray list = chatsList(store);
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject c = list.optJSONObject(i);
+            if (c != null && c.optInt("unread", 0) > 0) return c.optString("id", "");
+        }
+        JSONObject first = list.optJSONObject(0);
+        return first == null ? "" : first.optString("id", "");
+    }
+
+    /** Messages of one chat in arrival order; tolerates bot-name drift by scanning conversation keys. */
+    static JSONArray messagesForChat(JSONObject store, String chatId) {
+        if (store == null || chatId == null || chatId.isEmpty()) return new JSONArray();
+        JSONObject c = chatOf(store, chatId);
+        String bot = c == null ? "" : c.optString("bot", "");
+        JSONArray arr = messages(store, bot, chatId);
+        if (arr.length() > 0 || c == null) return arr;
+        JSONObject messages = store.optJSONObject("messages");
+        if (messages == null) return arr;
+        java.util.Iterator<String> it = messages.keys();
+        while (it.hasNext()) {
+            String k = it.next();
+            if (k != null && k.endsWith(":" + chatId)) {
+                JSONArray a = messages.optJSONArray(k);
+                if (a != null && a.length() > 0) return a;
+            }
+        }
+        return arr;
+    }
+
+    /** Display-only text for a stored message: optional subject header + body. Never parsed. */
+    static String displayText(JSONObject m) {
+        if (m == null) return "";
+        String text = m.optString("text", "");
+        String subj = m.optString("subject", "").trim();
+        if (subj.isEmpty()) return text;
+        if (text.equals(subj)) return subj;
+        if (text.startsWith(subj + "\n")) return text;
+        return text.isEmpty() ? subj : (subj + "\n\n" + text);
+    }
+
+    /**
+     * Snapshot consumed by the Amoo-process native virtual session through ConfigProvider "bot_view".
+     * Bounded in message count and chars so the Binder transaction stays small.
+     */
+    static JSONObject viewJson(JSONObject store, String preferredChatId, boolean enabled) {
+        JSONObject out = new JSONObject();
+        try {
+            String chatId = activeChatId(store, preferredChatId);
+            JSONObject chat = chatOf(store, chatId);
+            String bot = chat == null ? "" : chat.optString("bot", "");
+            String title = chat == null ? "" : chatTitle(chat, bot, chatId);
+            JSONArray msgs = messagesForChat(store, chatId);
+            int start = Math.max(0, msgs.length() - MAX_VIEW_MESSAGES);
+            List<JSONObject> keep = new ArrayList<JSONObject>();
+            int chars = 0;
+            for (int i = msgs.length() - 1; i >= start; i--) {
+                JSONObject m = msgs.optJSONObject(i);
+                if (m == null) continue;
+                JSONObject copy = new JSONObject();
+                copy.put("id", m.optString("id", ""));
+                copy.put("role", m.optString("role", "user"));
+                copy.put("text", m.optString("text", ""));
+                copy.put("subject", m.optString("subject", ""));
+                copy.put("kind", m.optString("kind", "message"));
+                copy.put("ts", m.optLong("ts", 0L));
+                copy.put("self", m.optBoolean("self", false));
+                copy.put("chat_id", m.optString("chat_id", chatId));
+                copy.put("bot", m.optString("bot", bot));
+                int cost = copy.optString("text", "").length() + 96;
+                if (!keep.isEmpty() && chars + cost > MAX_VIEW_CHARS) break;
+                chars += cost;
+                keep.add(copy);
+            }
+            JSONArray trimmed = new JSONArray();
+            for (int i = keep.size() - 1; i >= 0; i--) trimmed.put(keep.get(i));
+            JSONArray chatsOut = new JSONArray();
+            JSONArray all = chatsList(store);
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject c = all.optJSONObject(i);
+                if (c == null) continue;
+                JSONObject cc = new JSONObject();
+                cc.put("id", c.optString("id", ""));
+                cc.put("bot", c.optString("bot", ""));
+                cc.put("title", c.optString("title", ""));
+                cc.put("unread", c.optInt("unread", 0));
+                cc.put("lastTs", c.optLong("lastTs", 0L));
+                chatsOut.put(cc);
+            }
+            out.put("ok", true);
+            out.put("enabled", enabled);
+            out.put("activeChat", chatId);
+            out.put("activeBot", bot);
+            out.put("activeTitle", title);
+            out.put("unread", chat == null ? 0 : chat.optInt("unread", 0));
+            out.put("totalUnread", totalUnread(store));
+            out.put("chats", chatsOut);
+            out.put("messages", trimmed);
+            out.put("cursor", cursorOf(store));
+            out.put("lastPollTs", store.optLong("lastPollTs", 0L));
+            out.put("lastError", store.optString("lastError", ""));
+        } catch (Throwable ignore) { }
+        return out;
     }
 
     static JSONObject buildSendBody(String chatId, String bot, String text, String replyTo, String idemKey) {
